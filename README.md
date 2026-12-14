@@ -6,9 +6,12 @@ databases.
 
 ## Requirements and installation
 
-- Go 1.22 or newer, cgo enabled, and a C compiler for your target.
+- Go 1.25 or newer, cgo enabled, and a C compiler for your target.
 - Bundled runtimes: macOS arm64/amd64, Linux arm64/amd64 with glibc, and Windows
   amd64. Linux musl environments, including Alpine, are unsupported by these bundles.
+- The Linux amd64 bundle requires glibc 2.34 or newer. The Linux arm64 bundle
+  requires glibc 2.39 or newer, including `libmvec`. Both require `libstdc++`
+  providing `GLIBCXX_3.4.29`.
 - A writable runtime cache that permits native-library loading, or a preinstalled
   compatible library selected with `VELR_RUNTIME_PATH`.
 - `SEARCH` and creation options below require Velr runtime 0.2.62 or newer.
@@ -20,6 +23,15 @@ Run installation from your application's Go module. For a new module, first run
 ```sh
 go get github.com/velr-ai/velr-go-driver@latest
 ```
+
+The same module provides optional packages. See their quickstarts for the
+release bundle and local-library requirements.
+
+| Package | Use it to |
+| --- | --- |
+| [`velrimport`](velrimport/README.md) | Bulk-load CSV files into a Velr database |
+| [`gds`](gds/README.md) | Project graphs and run graph algorithms |
+| [`ontology`](ontology/README.md) | Validate a graph model, review its enforcement plan, and install constraints |
 
 ## Quick start
 
@@ -159,11 +171,23 @@ fmt.Println(rows) // [map[age:42 name:Alice]]
 ```
 
 `Query` collects all rows in memory. `Cell.Value()` produces `nil`, `bool`,
-`int64`, `float64`, strings, or decoded JSON. JSON numbers use `float64`; use a
-`json.Decoder` with `UseNumber` on `Cell.Bytes` when exact JSON integers matter.
+`int64`, `float64`, strings, or decoded JSON. JSON integers fitting `int64`
+remain exact, including inside lists, maps, and node properties. Decimal and
+exponent tokens become `float64`; numbers outside these ranges remain
+`json.Number`. Code that previously asserted `float64` for nested integers must
+accept `int64` instead.
 `AsProperty()` decodes nodes, relationships, paths, and spatial values;
 `AsPropertyValue()` returns typed property values. Use unique result aliases:
 Cypher rejects duplicate result column names.
+
+### Load records in batches
+
+Use `RunWithParams` with `UNWIND $people`, as above, to create multiple records
+in one query. Split large imports into batches that fit your application's
+memory budget. Each call commits independently; use `Transaction` and
+`Tx.RunWithParams` when several batches must commit together. For records
+already stored as Arrow data, use [Arrow import and export](#arrow-import-and-export)
+to bind a batch and query it with `UNWIND BIND('name') AS row`.
 
 ### Stream tables and read typed rows
 
@@ -217,10 +241,13 @@ fmt.Println(ok, name, age) // true Alice 42
 
 `Rows.Next` returns cells; `velr.Scan` and `Cell.AssignTo` support typed access.
 `Table.ForEachRow` closes its temporary cursor even when the callback fails.
-Keep producing connections, transactions, and streams alive while reading.
+Keep producing connections, transactions, and streams open while reading.
 Close cursors before tables, tables before streams, and results before their
-transaction/connection. Cells own their Go byte slices; collected Go values
-remain usable after handles close.
+transaction/connection. Closing a producing handle invalidates its dependent
+handles; further reads return `ErrClosed`. Close those dependent handles too
+to release their resources. A table supports one open row cursor; close it
+before opening another or calling `ToArrowIPC`. Cells own their Go byte slices;
+collected Go values remain usable after handles close.
 
 ### Row caps
 
@@ -275,11 +302,19 @@ fmt.Println(rows) // [map[name:kept]]
 For manual control, `BeginTx` returns a transaction with `Commit`, `Rollback`,
 and `Close`. Closing an uncommitted transaction rolls it back; commit/rollback
 consumes it. Finish result handles before ending a transaction.
+Commit and rollback return `ErrConnBusy` while results or anonymous savepoints
+remain open, leaving the transaction active.
+`Transaction` returns callback or commit errors joined with any rollback
+failure; use `errors.Is` to inspect either cause. It always closes its
+transaction, including after a callback panic. Results that escape the callback
+become unusable and must still be closed to release their resources.
 
 `Savepoint.Release` keeps changes; `Rollback` discards changes after the
 savepoint and releases it. Closing an active handle also rolls back and releases
-it, including named handles from `SavepointNamed`. Named savepoints release
-newest first. `RollbackTo(name)` retains its target and discards newer named
+it, including named handles from `SavepointNamed`. Complete savepoints newest
+first and keep anonymous handles until completion; garbage collection does
+not roll them back. Close the transaction to discard an abandoned savepoint.
+`RollbackTo(name)` retains its target and discards newer named
 savepoints. Commit releases surviving named savepoints automatically.
 
 ## Errors and concurrency
@@ -313,12 +348,81 @@ explicit transaction, start a new transaction.
 
 Check errors both when starting queries and while advancing tables or rows.
 Use `errors.As(err, &queryErr)` with `var queryErr *velr.Error` to inspect its
-numeric `Code` and diagnostic `Message`; invalid Go arguments can return
-ordinary Go errors. A connection and its handles must not be used concurrently
-by multiple goroutines. Use separate connections for parallel work. Explicit
-`Close` is idempotent.
+numeric `Code`, broad `Kind`, query `Category`, diagnostic `Detail`, and
+`Phase`. `Message` is a single-line summary; `Hint` and source locations provide
+guidance when available. `queryErr.Error()` is suitable for single-line logs.
+Display `Report` when you need the full diagnostic with query source and
+markers; code that previously displayed `Message` for this purpose should use
+`Report` instead.
+
+The exported `CodeArgument`, `CodeUTF8`, `CodeState`, `CodeQuery`, `CodeCanceled`,
+and `CodeDeadline` constants retain the numeric statuses `-1` through `-6`.
+Invalid Go query arguments return `*Error` with `CodeArgument`. For runtimes
+that provide structured filesystem errors, use `errors.Is` with
+`fs.ErrNotExist`, `fs.ErrPermission`, or `fs.ErrExist`. Older runtimes retain
+their full `Report` but leave query classification and source fields empty.
+Use `errors.Is` with `ErrClosed` for a closed handle or
+ancestor, `ErrTxDone` for a committed or rolled-back transaction, and
+`ErrConnBusy` when an active result or transaction prevents an operation.
+
+A connection and its handles may be shared across goroutines. Share their
+pointers; do not copy handle values. Operations on the same connection are
+serialized while they access the database; use
+separate connections for parallel execution. Multi-step query and result
+workflows can interleave, so coordinate their use and closure in your
+application. An open `Stream` or `Tx` reserves its connection: unrelated
+connection operations return `ErrConnBusy`. Within a transaction, close an
+active `TxStream` before starting another query. `Close` waits for an in-flight
+database operation and is idempotent.
 
 ## Features and integrations
+
+### Constraints
+
+Use keys, uniqueness, existence, and type constraints on node properties and
+relationship properties. Constraints support every stored Velr property type,
+including bytes, spatial values, CAD geometry, affine transforms, lists, and
+vectors. Run the schema statement with `db.Run`, then use `db.Query` for the
+separate write that returns the component ID.
+
+```cypher
+CREATE CONSTRAINT component_id IF NOT EXISTS FOR (c:Component) REQUIRE c.id IS KEY;
+MERGE (c:Component {id:'C-1'}) RETURN c.id AS id;
+```
+
+See the [constraints guide](GUIDE.md#constraints) and the
+[complete syntax reference](QUERY_LANGUAGE.md#constraints).
+
+Use the [Go ontology package](ontology/README.md) or `velr-admin ontology` to
+validate a YAML or JSON graph model, review the proposed constraints, and
+apply the reviewed plan to a Velr database.
+
+### Quantified path patterns
+
+Use `{2}` after a parenthesized path pattern to match exactly two repetitions.
+The variables inside the repeated pattern are lists in traversal order when
+used in `RETURN`.
+
+```go
+if err := db.Run(`CREATE (:Stop {name: 'Central'})
+    -[:NEXT]->(:Stop {name: 'North'})-[:NEXT]->(:Stop {name: 'Airport'})`); err != nil {
+    log.Fatal(err)
+}
+routes, err := db.Query(`
+    MATCH (:Stop {name: 'Central'}) ((departure)-[:NEXT]->(arrival)){2}
+    RETURN [stop IN departure | stop.name] AS departures,
+           [stop IN arrival | stop.name] AS arrivals
+`)
+if err != nil {
+    log.Fatal(err)
+}
+for _, route := range routes {
+    fmt.Println(route["departures"], route["arrivals"]) // [Central North] [North Airport]
+}
+```
+
+See [quantified path patterns](QUERY_LANGUAGE.md#quantified-path-patterns) for
+repetition ranges and predicates.
 
 ### SEARCH
 
@@ -439,10 +543,11 @@ CALL db.index.vector.queryNodes('chunkEmbedding', 10, $embedding)
 YIELD node, score RETURN node, score ORDER BY score DESC
 ```
 
-Fulltext procedure scores use the same scale as `SEARCH`; without an explicit
-options limit they return at most 1,000 matches. Vector procedures retain raw
-cosine or negative squared Euclidean scores, so their scores differ from
-`SEARCH`. Registered embedders also accept text queries through vector procedures.
+Fulltext procedure scores use the same scale as `SEARCH`. Without an explicit
+options limit they return at most 1,000 matches. Vector procedures share the
+`SEARCH` cosine scale and return `-squaredDistance` for Euclidean/L2 indexes.
+Convert an older raw cosine procedure threshold `t` to `(1 + t) / 2`.
+Registered embedders also accept text queries through vector procedures.
 
 ### Arrow import and export
 
@@ -515,8 +620,12 @@ fmt.Println(plan)
 ```
 
 Graph shape describes stored data rather than declaring a schema. `Explain`
-does not execute a query; `ExplainAnalyze` executes it, including writes.
+and `ExplainAnalyze` return plan diagnostics; tracing does not persist writes.
+`ExplainAnalyze` does not report actual row counts or elapsed execution times.
+Use `DB.ExplainWithParams` for queries with named parameters.
 `Snapshot` returns owned structured data usable after the trace closes.
+An explain trace remains usable after its producing connection or transaction
+closes; close the trace when finished.
 `SHOW INDEXES` lists range, fulltext, and vector indexes. `db.labels()`,
 `db.relationshipTypes()`, and `db.propertyKeys()` list the graph's labels,
 relationship types, and property names.

@@ -66,6 +66,29 @@ stream, table, and rows. Check errors from both the query call and result reads
 with `errors.Is(err, context.Canceled)` and
 `errors.Is(err, context.DeadlineExceeded)`.
 
+### Inspect errors
+
+Use `errors.As` to inspect `*velr.Error`. `Code` distinguishes invalid arguments,
+handle state, general query/database failure, cancellation, and deadlines.
+When the runtime supplies structured diagnostics, `Kind`, `Category`, `Detail`,
+and `Phase` identify the failure without examining its text. `Line`, `Column`,
+and end coordinates identify a primary source location; zero means unavailable.
+`Locations` preserves multiple candidates when a location is ambiguous.
+
+`Error()` and `Message` are single-line summaries. Display `Report` for the
+full diagnostic, including source markers, and `Hint` for a suggested remedy.
+With older runtimes, query classification and source fields remain empty;
+`Report` retains the complete diagnostic. Use `errors.Is` for cancellation,
+handle-state sentinels, and structured filesystem errors such as
+`fs.ErrNotExist`, `fs.ErrPermission`, and `fs.ErrExist`.
+
+Structured database contention, read-only access, required migration, and graph
+constraint failures also match `ErrDatabaseBusy`, `ErrReadOnly`,
+`ErrMigrationRequired`, and `ErrConstraint` through `errors.Is`. SQLite failures
+can expose `SQLiteErrorCode` and `SQLiteErrorName`. `IsRetryable()` identifies a
+condition that may clear; recover the transaction appropriately before retrying.
+It does not guarantee that replaying a write is safe.
+
 ## Reading Results
 
 For typed row handling, use `Rows.NextInto` or `velr.Scan`:
@@ -114,6 +137,23 @@ become `velr.Path`, and spatial GeoJSON values become `velr.GeoJSON`.
 Use `PropertyValue.Type` or `PropertyValue.Kind()` for the Velr kind, and
 `PropertyValue.GoValue()` when you want ordinary Go values.
 
+### Handle lifetime and concurrency
+
+A connection and its handles may be shared across goroutines. Access to one
+connection is serialized; use separate connections for parallel database work.
+Coordinate multi-step workflows, including result consumption and closure,
+because calls from other goroutines can interleave. An open `Stream` or `Tx`
+reserves its connection; unrelated operations return `ErrConnBusy`. An open
+`TxStream` similarly prevents starting another query in its transaction.
+
+Keep producing connections, transactions, streams, and tables open while
+reading their results. A table supports one open `Rows`; close it before
+opening another or exporting Arrow. Closing an ancestor makes its dependent
+handles return `ErrClosed`. Close those handles too to release resources.
+Cells, collected Go values, and explain traces remain usable after their
+producing handles close. `Close` is idempotent and waits for an in-flight
+database operation. Check these states with `errors.Is`.
+
 ## Transactions And Savepoints
 
 Use `Transaction` for commit-on-success and rollback-on-error:
@@ -139,6 +179,22 @@ err := db.Transaction(func(tx *velr.Tx) error {
 
 Explicit transactions are available with `BeginTx`, `Commit`, `Rollback`, and
 `Close`. Closing an uncommitted transaction rolls it back.
+
+Close transaction results and anonymous savepoints before `Commit` or
+`Rollback`; otherwise they return `ErrConnBusy` and leave the transaction
+active. Transaction operations after a successful commit or rollback return
+`ErrTxDone`.
+
+`Transaction` always closes its transaction after the callback finishes or
+panics. If rollback fails, the returned error joins that failure with the
+callback or commit error; `errors.Is` can match either cause. A callback panic
+propagates after cleanup. Close callback result handles before returning;
+escaped results become unusable but still require `Close` to release resources.
+
+Complete savepoints newest first with `Release`, `Rollback`, or `Close`.
+Keep anonymous savepoint handles until completion: garbage collection does
+not roll them back. Close the transaction to discard an abandoned savepoint
+and its uncommitted changes.
 
 Named savepoints use `SavepointNamed`, `RollbackTo`, and `ReleaseSavepoint`.
 Named savepoints are stack-like: release the most recently created active named
@@ -176,6 +232,83 @@ rows, err := db.Query(`
 Use `YIELD` to compose the command with `WHERE` and `RETURN`. Plain
 `SHOW CURRENT GRAPH SHAPE` returns the default projection; `YIELD *` exposes the
 full current row shape.
+
+## Constraints
+
+`IS UNIQUE` compares complete property tuples. `IS KEY` also requires every
+component. Both rules support a single property or a tuple on nodes and
+relationships. Use `IS NOT NULL` to require a property and `IS TYPED` to
+restrict the type of a stored value. With `IS TYPED`, the property may be absent.
+
+Constraints support every stored Velr property type.
+
+| Family | Type names |
+| --- | --- |
+| Scalars | `BOOLEAN`, `STRING`, `INTEGER`, `FLOAT`, `BYTES` |
+| Temporal | `DATE`, `LOCAL TIME`, `ZONED TIME`, `LOCAL DATETIME`, `ZONED DATETIME`, `DURATION` |
+| Spatial | `POINT`, `GEOMETRY`, `GEOGRAPHY` |
+| CAD | `CAD_GEOMETRY`, `AFFINE_TRANSFORM3` |
+| Lists | `LIST`, or `LIST<type NOT NULL>` for `BOOLEAN`, `STRING`, `INTEGER`, or `FLOAT` members |
+| Vectors | `VECTOR`, or `VECTOR<type>(dimension)` with `INTEGER8`, `INTEGER16`, `INTEGER32`, `INTEGER64`, `FLOAT32`, or `FLOAT64` and a dimension from 1 to 4096 |
+
+Use `|` for a type union such as `INTEGER | STRING`. Bare `LIST` and `VECTOR`
+accept any stored value of that kind. For CAD values, bind JSON as text
+in `velr.Params` and pass it to `cadGeometry($shape)` or `affineTransform3($placement)`
+before storing the property.
+
+Run each schema statement with `db.Run` and each inspection statement with
+`db.Query`. Keep schema changes and graph writes in separate transactions.
+Creating a constraint checks existing data before installing the rule.
+Uniqueness is enforced during writes. Existence, type, and graph-label rules are
+checked before commit.
+
+This workflow adds a standalone key and extends the graph type. An `Assembly`
+must also have the `Tracked` label. A `USES` relationship requires an
+`Assembly` source, a `Component` target, and an affine transform property.
+
+```cypher
+CREATE CONSTRAINT component_id IF NOT EXISTS FOR (c:Component) REQUIRE c.id IS KEY;
+ALTER CURRENT GRAPH TYPE ADD {
+  (:Assembly => :Tracked {serial :: STRING NOT NULL}),
+  (:Assembly)-[:USES => {placement :: AFFINE_TRANSFORM3 NOT NULL}]->(:Component)
+};
+SHOW CONSTRAINTS YIELD name, type ORDER BY name;
+SHOW CURRENT GRAPH TYPE;
+DROP CONSTRAINT component_id IF EXISTS;
+```
+
+`SHOW INDEXES` lists the indexes owned by uniqueness and key constraints.
+Dropping a standalone constraint leaves the graph data in place. For graph
+types, `SET` replaces the full rule set, including standalone constraints.
+`ADD` extends the graph type, `ALTER` revises declared elements, and `DROP`
+removes selected elements or named rules. See the
+[complete constraint reference](QUERY_LANGUAGE.md#constraints).
+
+Use [`ontology.Validate`, `ontology.Plan`, and `ontology.Apply`](ontology/README.md)
+to turn a YAML or JSON graph model into enforced constraints from Go. Review
+the plan before applying it. Apply checks the catalog and commits the schema
+changes in one transaction. The
+[ontology guide](https://docs.rs/velr-ontology/latest/velr_ontology/guide/index.html)
+covers supported model formats and enforcement rules.
+
+## Quantified path patterns
+
+Bind the starting stop name as the `origin` query parameter. The example
+follows one to three consecutive `NEXT` relationships, checking the arrival
+node at every repetition.
+
+```cypher
+MATCH (origin:Stop {name: $origin})
+OPTIONAL MATCH (origin) ((departure)-[:NEXT]->(arrival WHERE arrival.open = true)){1,3} (destination)
+RETURN [stop IN arrival | stop.name] AS stops, destination.name AS destination
+ORDER BY size(stops)
+```
+
+The `arrival` group contains the arrival nodes in traversal order.
+`OPTIONAL MATCH` returns null for the group and destination when no path
+qualifies. Use a zero lower bound such as `{0,3}` when a match at the starting
+stop should return an empty group. See [quantified path patterns](QUERY_LANGUAGE.md#quantified-path-patterns)
+for bound and predicate syntax.
 
 ## SEARCH
 
@@ -223,11 +356,12 @@ Null query values and zero limits yield no matches; `OPTIONAL MATCH` preserves
 an input row with null entity/score values. Correlated `EXISTS { ... }` and
 `COUNT { ... }` support these searches, including optional-row counting.
 
-Cosine SEARCH scores use `(1 + cosine) / 2`, and Euclidean SEARCH scores use
-`1 / (1 + squaredDistance)`, both in `0..1`. Dot scores are unbounded. The
-compatible vector `CALL` procedures retain raw cosine and negative squared
-Euclidean scores. Fulltext scores use the same query-specific scale in both
-forms. Use `ORDER BY score DESC` to order result rows explicitly.
+Cosine `SEARCH` and vector procedure scores use `(1 + cosine) / 2` in `0..1`.
+Convert an older raw cosine procedure threshold `t` to `(1 + t) / 2`. For
+Euclidean/L2, `SEARCH` returns `1 / (1 + squaredDistance)` and the procedures
+return `-squaredDistance`. Dot-product scores are unbounded. Fulltext scores use
+the same query-specific scale in both forms. Use `ORDER BY score DESC` to order
+result rows explicitly.
 
 ## Fulltext Search
 
@@ -332,10 +466,9 @@ fmt.Println(rows)
 
 The compatible procedure form is
 `CALL db.index.vector.queryNodes('chunkEmbedding', 10, $embedding) YIELD node, score`.
-It retains its original score scale, as described in [SEARCH](#search).
 
-For exact query-time scoring without a native vector index, use the
-Neo4j-compatible scalar function `vector.similarity.cosine(left, right)` inside
+For exact query-time scoring, use the scalar function
+`vector.similarity.cosine(left, right)` inside
 `WITH`, `WHERE`, `RETURN`, and `ORDER BY`.
 
 For text-to-vector search, register an embedding callback and reference it from
@@ -343,9 +476,8 @@ For text-to-vector search, register an embedding callback and reference it from
 indexed source values change and for text queries passed to
 `CALL db.index.vector.queryNodes(...)`.
 
-`OPTIONS { indexConfig: ... }` configures Velr vector indexes. Prefer the
-Neo4j-style names where they exist; shorter aliases are accepted for existing
-queries and examples.
+`OPTIONS { indexConfig: ... }` configures Velr vector indexes. The dotted
+option names are accepted alongside their short aliases.
 
 ```cypher
 OPTIONS {
@@ -482,18 +614,33 @@ For structured access, use `PlanCount`, `PlanMeta`, `StepCount`, `StepMeta`,
 `SQLitePlanDetails`, or `Snapshot`. For compact rendering use `CompactLen`,
 `CompactBytes`, `CompactString`, or `WriteCompact`.
 
-`ExplainAnalyze` executes the query, including writes. Close the returned trace
-when finished. Structured APIs expose detailed plans for diagnostic tools;
-ordinary applications can use `CompactString`.
+Use `DB.ExplainWithParams` for a query with named parameters:
+
+```go
+trace, err := db.ExplainWithParams(
+    "MATCH (n:Person) WHERE n.age >= $age RETURN n.name",
+    velr.Params{"age": int64(18)},
+)
+if err != nil {
+    log.Fatal(err)
+}
+defer trace.Close()
+```
+
+The returned trace owns its data and remains usable after its connection closes.
+Close it when finished. `ExplainAnalyze` returns plan diagnostics without actual
+row counts or elapsed execution times. Use `Run` or `Query` to execute application
+queries; plan tracing does not persist writes. Structured APIs expose plans for
+diagnostic tools; ordinary applications can use `CompactString`.
 
 
 ## Schema Migration
 
 Velr does not migrate supported older databases automatically on open. Use the
 driver migration API, or run `MIGRATE DATABASE`, from maintenance code when you
-intend to update the on-disk schema. New databases use schema version 11;
-schema versions 3 through 9 require migration on a writable connection before
-graph queries or transactions can run. Reopen read-only connections after
+intend to update the on-disk schema. New databases use schema version 12.
+Versions 3 through 9 and version 11 require migration on a writable connection
+before graph queries or transactions can run. Reopen read-only connections after
 migration. Databases created before Velr 0.2.14 require reimporting source data.
 
 ```go

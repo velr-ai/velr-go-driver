@@ -3,3 +3,4 @@
 package velr
 
 var embeddedRuntime []byte
+var embeddedRuntimeSHA256 string

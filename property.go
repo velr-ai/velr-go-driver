@@ -108,7 +108,8 @@ type Node struct {
 	// Identity is the runtime-local numeric node identifier.
 	Identity int64
 
-	// ElementID is the stable textual node identifier exposed by Cypher.
+	// ElementID is the text form of Identity included in decoded node results.
+	// Query the numeric identifier with id(node); elementId() is unsupported.
 	ElementID string
 
 	// Labels contains the node labels in database order.
@@ -123,7 +124,8 @@ type Relationship struct {
 	// Identity is the runtime-local numeric relationship identifier.
 	Identity int64
 
-	// ElementID is the stable textual relationship identifier exposed by Cypher.
+	// ElementID is the text form of Identity included in decoded relationship results.
+	// Query the numeric identifier with id(relationship); elementId() is unsupported.
 	ElementID string
 
 	// Type is the relationship type.
@@ -135,10 +137,10 @@ type Relationship struct {
 	// End is the runtime-local numeric identifier of the end node.
 	End int64
 
-	// StartElementID is the stable textual identifier of the start node.
+	// StartElementID is the text form of Start included in decoded results.
 	StartElementID string
 
-	// EndElementID is the stable textual identifier of the end node.
+	// EndElementID is the text form of End included in decoded results.
 	EndElementID string
 
 	// Properties contains decoded relationship properties keyed by property name.

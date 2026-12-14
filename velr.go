@@ -209,8 +209,14 @@ typedef struct velr_explain_stmt_meta {
 } velr_explain_stmt_meta;
 
 typedef void (*fn_velr_string_free)(char*);
+typedef char* (*fn_velr_error_details_json)(const char*);
 typedef void (*fn_velr_free)(uint8_t*, size_t);
 typedef velr_code (*fn_velr_open)(const char*, velr_db**, char**);
+typedef struct velr_extension_config {
+	const char *path;
+	size_t memory_limit_bytes;
+} velr_extension_config;
+typedef velr_code (*fn_velr_open_with_extensions)(const char*, const velr_extension_config*, size_t, velr_db**, char**);
 typedef velr_code (*fn_velr_create)(const char*, const char* const*, size_t, velr_db**, char**);
 typedef velr_code (*fn_velr_inline_edge_properties_json)(velr_db*, char**, char**);
 typedef velr_code (*fn_velr_open_existing_readonly)(const char*, velr_db**, char**);
@@ -280,6 +286,7 @@ typedef velr_code (*fn_velr_tx_bind_arrow)(velr_tx*, const char*, const struct A
 typedef velr_code (*fn_velr_tx_bind_arrow_ipc)(velr_tx*, const char*, const uint8_t*, size_t, char**);
 typedef velr_code (*fn_velr_tx_bind_arrow_chunks)(velr_tx*, const char*, const velr_arrow_chunks*, const velr_strview*, size_t, char**);
 typedef velr_code (*fn_velr_explain)(velr_db*, const char*, velr_explain_trace**, char**);
+typedef velr_code (*fn_velr_explain_with_params)(velr_db*, const char*, const velr_query_params*, velr_explain_trace**, char**);
 typedef velr_code (*fn_velr_explain_analyze)(velr_db*, const char*, velr_explain_trace**, char**);
 typedef velr_code (*fn_velr_tx_explain)(velr_tx*, const char*, velr_explain_trace**, char**);
 typedef velr_code (*fn_velr_tx_explain_analyze)(velr_tx*, const char*, velr_explain_trace**, char**);
@@ -300,8 +307,11 @@ typedef struct velr_api {
 	void *handle;
 	char err[1024];
 	fn_velr_string_free velr_string_free;
+	fn_velr_error_details_json velr_error_details_json;
 	fn_velr_free velr_free;
 	fn_velr_open velr_open;
+	fn_velr_open_with_extensions velr_open_with_extensions;
+	fn_velr_open_with_extensions velr_open_existing_readonly_with_extensions;
 	fn_velr_create velr_create;
 	fn_velr_inline_edge_properties_json velr_inline_edge_properties_json;
 	fn_velr_open_existing_readonly velr_open_existing_readonly;
@@ -371,6 +381,7 @@ typedef struct velr_api {
 	fn_velr_tx_bind_arrow_ipc velr_tx_bind_arrow_ipc;
 	fn_velr_tx_bind_arrow_chunks velr_tx_bind_arrow_chunks;
 	fn_velr_explain velr_explain;
+	fn_velr_explain_with_params velr_explain_with_params;
 	fn_velr_explain_analyze velr_explain_analyze;
 	fn_velr_tx_explain velr_tx_explain;
 	fn_velr_tx_explain_analyze velr_tx_explain_analyze;
@@ -409,6 +420,8 @@ static int velr_go_api_load(velr_api *api, const char *path) {
 	VELR_GO_LOAD(velr_string_free);
 	VELR_GO_LOAD(velr_free);
 	VELR_GO_LOAD(velr_open);
+	api->velr_open_with_extensions = (fn_velr_open_with_extensions)velr_go_symbol(api->handle, "velr_open_with_extensions");
+	api->velr_open_existing_readonly_with_extensions = (fn_velr_open_with_extensions)velr_go_symbol(api->handle, "velr_open_existing_readonly_with_extensions");
 	api->velr_create = (fn_velr_create)velr_go_symbol(api->handle, "velr_create");
 	api->velr_inline_edge_properties_json = (fn_velr_inline_edge_properties_json)velr_go_symbol(api->handle, "velr_inline_edge_properties_json");
 	VELR_GO_LOAD(velr_open_existing_readonly);
@@ -493,14 +506,23 @@ static int velr_go_api_load(velr_api *api, const char *path) {
 	api->velr_run_with_control = (fn_velr_run_with_control)velr_go_symbol(api->handle, "velr_run_with_control");
 	api->velr_tx_exec_start_with_control = (fn_velr_tx_exec_start_with_control)velr_go_symbol(api->handle, "velr_tx_exec_start_with_control");
 	api->velr_tx_run_with_control = (fn_velr_tx_run_with_control)velr_go_symbol(api->handle, "velr_tx_run_with_control");
+	api->velr_explain_with_params = (fn_velr_explain_with_params)velr_go_symbol(api->handle, "velr_explain_with_params");
+	api->velr_error_details_json = (fn_velr_error_details_json)velr_go_symbol(api->handle, "velr_error_details_json");
 	return 0;
 }
 
 static const char *velr_go_api_error(velr_api *api) { return api->err; }
 
 static void velr_go_string_free(velr_api *api, char *s) { api->velr_string_free(s); }
+static char *velr_go_error_details_json(velr_api *api, const char *error) { return api->velr_error_details_json ? api->velr_error_details_json(error) : NULL; }
 static void velr_go_free(velr_api *api, uint8_t *p, size_t len) { api->velr_free(p, len); }
 static velr_code velr_go_open(velr_api *api, const char *path, velr_db **out, char **err) { return api->velr_open(path, out, err); }
+static fn_velr_open_with_extensions velr_go_extension_opener(velr_api *api, int readonly) {
+	return readonly ? api->velr_open_existing_readonly_with_extensions : api->velr_open_with_extensions;
+}
+static velr_code velr_go_open_with_extensions(fn_velr_open_with_extensions open, const char *path, const velr_extension_config *extensions, size_t count, velr_db **out, char **err) {
+	return open(path, extensions, count, out, err);
+}
 static int velr_go_has_create(velr_api *api) { return api->velr_create != NULL; }
 static int velr_go_has_inline_edge_properties(velr_api *api) { return api->velr_inline_edge_properties_json != NULL; }
 static velr_code velr_go_create(velr_api *api, const char *path, char **names, size_t count, velr_db **out, char **err) { return api->velr_create(path, (const char* const*)names, count, out, err); }
@@ -592,6 +614,8 @@ static velr_code velr_go_tx_bind_arrow_chunks(velr_api *api, velr_tx *tx, const 
 	return api->velr_tx_bind_arrow_chunks(tx, logical, cols, colnames, col_count, err);
 }
 static velr_code velr_go_explain(velr_api *api, velr_db *db, const char *cypher, velr_explain_trace **out, char **err) { return api->velr_explain(db, cypher, out, err); }
+static int velr_go_has_explain_with_params(const velr_api *api) { return api->velr_explain_with_params != NULL; }
+static velr_code velr_go_explain_with_params(velr_api *api, velr_db *db, const char *cypher, const velr_query_params *params, velr_explain_trace **out, char **err) { return api->velr_explain_with_params(db, cypher, params, out, err); }
 static velr_code velr_go_explain_analyze(velr_api *api, velr_db *db, const char *cypher, velr_explain_trace **out, char **err) { return api->velr_explain_analyze(db, cypher, out, err); }
 static velr_code velr_go_tx_explain(velr_api *api, velr_tx *tx, const char *cypher, velr_explain_trace **out, char **err) { return api->velr_tx_explain(tx, cypher, out, err); }
 static velr_code velr_go_tx_explain_analyze(velr_api *api, velr_tx *tx, const char *cypher, velr_explain_trace **out, char **err) { return api->velr_tx_explain_analyze(tx, cypher, out, err); }
@@ -642,43 +666,8 @@ const (
 	errDeadline  = int(C.VELR_GO_EDEADLINE)
 )
 
-// Error is returned by Velr runtime and driver operations.
-//
-// For openCypher errors, Message identifies the query error category and
-// compile-time or runtime phase, followed by diagnostic context. Code is a
-// numeric operation status, separate from the query category. Use errors.As
-// to inspect an Error returned by query execution or result iteration.
-// Query categories include SyntaxError, TypeError, ArgumentError, EntityNotFound,
-// ConstraintVerificationFailed, SemanticError, ParameterMissing, and ArithmeticError.
-type Error struct {
-	// Code is a numeric operation status, separate from the Cypher error category.
-	Code int
-
-	// Message is the human-readable error message returned by the runtime or driver.
-	Message string
-}
-
-// Error returns the formatted Velr error message.
-func (e *Error) Error() string {
-	if e.Message == "" {
-		return fmt.Sprintf("velr error (code %d)", e.Code)
-	}
-	return fmt.Sprintf("velr error (code %d): %s", e.Code, e.Message)
-}
-
-// Is reports whether a stopped query matches context.Canceled or
-// context.DeadlineExceeded. Use errors.Is to check either outcome.
-func (e *Error) Is(target error) bool {
-	return (e.Code == errCancelled && target == context.Canceled) ||
-		(e.Code == errDeadline && target == context.DeadlineExceeded)
-}
-
-func newError(code int, message string) error {
-	return &Error{Code: code, Message: message}
-}
-
 type nativeRuntime struct {
-	api  C.velr_api
+	api  *C.velr_api
 	path string
 }
 
@@ -703,9 +692,18 @@ func runtimeAPI() (*nativeRuntime, error) {
 		}
 		defer free()
 
-		rt := &nativeRuntime{path: path}
-		if C.velr_go_api_load(&rt.api, cpath) != 0 {
-			globalRuntime.err = errors.New(C.GoString(C.velr_go_api_error(&rt.api)))
+		// Keep the function table in C memory for the process-wide runtime's
+		// lifetime, so cgo does not rescan its pointer fields on every call.
+		api := (*C.velr_api)(C.calloc(1, C.size_t(unsafe.Sizeof(C.velr_api{}))))
+		if api == nil {
+			globalRuntime.err = errors.New("allocate Velr native API table")
+			return
+		}
+		rt := &nativeRuntime{path: path, api: api}
+		if C.velr_go_api_load(rt.api, cpath) != 0 {
+			globalRuntime.err = errors.New(C.GoString(C.velr_go_api_error(rt.api)))
+			C.velr_go_close_library(rt.api.handle)
+			C.free(unsafe.Pointer(rt.api))
 			return
 		}
 		globalRuntime.rt = rt
@@ -790,33 +788,53 @@ func currentRuntimePlatform() (runtimePlatform, bool) {
 }
 
 func materializeRuntime(runtimeBytes []byte, filename string) (string, error) {
-	base := runtimeCacheDir()
+	base, err := runtimeCacheDir()
+	if err != nil {
+		return "", err
+	}
 	path, err := materializeRuntimeInCacheDir(runtimeBytes, filename, base)
 	if err != nil {
-		return "", fmt.Errorf("extract bundled Velr runtime to %q: %w; set VELR_CACHE_DIR to a writable directory or VELR_RUNTIME_PATH to an existing native library", base, err)
+		return "", runtimeCacheError(base, err)
 	}
 	return path, nil
 }
 
-func runtimeCacheDir() string {
+func runtimeCacheError(base string, err error) error {
+	return fmt.Errorf("extract bundled Velr runtime to %q: %w; set VELR_CACHE_DIR to a writable directory or VELR_RUNTIME_PATH to an existing native library", base, err)
+}
+
+func runtimeCacheDir() (string, error) {
 	if base := os.Getenv("VELR_CACHE_DIR"); base != "" {
-		return base
+		return base, nil
 	}
 	base, err := os.UserCacheDir()
 	if err != nil || base == "" {
-		base = os.TempDir()
+		// A shared, predictable directory under os.TempDir can be precreated by
+		// another user. MkdirTemp creates a private directory with mode 0700.
+		base, err = os.MkdirTemp("", "velr-go-runtime-")
+		if err != nil {
+			return "", fmt.Errorf("create private Velr runtime cache: %w; set VELR_CACHE_DIR to a writable private directory", err)
+		}
 	}
-	return base
+	return base, nil
+}
+
+func runtimeCachePath(base, filename string, sum [sha256.Size]byte) string {
+	hash := hex.EncodeToString(sum[:])
+	return filepath.Join(base, "velr", "go-runtime", runtime.GOOS+"-"+runtime.GOARCH+"-"+hash, filename)
 }
 
 func materializeRuntimeInCacheDir(runtimeBytes []byte, filename string, base string) (string, error) {
 	sum := sha256.Sum256(runtimeBytes)
-	hash := hex.EncodeToString(sum[:])
-	dir := filepath.Join(base, "velr", "go-runtime", runtime.GOOS+"-"+runtime.GOARCH+"-"+hash)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	return materializeRuntimeWithDigestInCacheDir(runtimeBytes, filename, base, sum)
+}
+
+func materializeRuntimeWithDigestInCacheDir(runtimeBytes []byte, filename, base string, sum [sha256.Size]byte) (string, error) {
+	path := runtimeCachePath(base, filename, sum)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, filename)
 	if runtimeFileMatches(path, sum) {
 		return path, nil
 	}
@@ -963,7 +981,7 @@ func fileExists(path string) bool {
 
 func cString(value, what string) (*C.char, func(), error) {
 	if strings.IndexByte(value, 0) >= 0 {
-		return nil, nil, fmt.Errorf("%s contains NUL byte", what)
+		return nil, nil, argumentErrorf("%s contains NUL byte", what)
 	}
 	p := C.CString(value)
 	return p, func() { C.free(unsafe.Pointer(p)) }, nil
@@ -984,7 +1002,7 @@ func strviewFromBytes(bytes []byte) (C.velr_strview, func()) {
 
 func strviewFromString(value string) (C.velr_strview, func(), error) {
 	if strings.IndexByte(value, 0) >= 0 {
-		return C.velr_strview{}, nil, fmt.Errorf("string contains NUL byte")
+		return C.velr_strview{}, nil, argumentErrorf("string contains NUL byte")
 	}
 	view, free := strviewFromBytes([]byte(value))
 	return view, free, nil
@@ -995,7 +1013,7 @@ func (rt *nativeRuntime) takeErr(p *C.char) string {
 		return ""
 	}
 	msg := C.GoString(p)
-	C.velr_go_string_free(&rt.api, p)
+	C.velr_go_string_free(rt.api, p)
 	return msg
 }
 
@@ -1003,11 +1021,18 @@ func (rt *nativeRuntime) rcToErr(rc C.velr_code, errPtr *C.char) error {
 	code := int(rc)
 	if code == int(C.VELR_GO_OK) {
 		if errPtr != nil {
-			C.velr_go_string_free(&rt.api, errPtr)
+			C.velr_go_string_free(rt.api, errPtr)
 		}
 		return nil
 	}
-	return newError(code, rt.takeErr(errPtr))
+	var details string
+	if errPtr != nil {
+		if metadata := C.velr_go_error_details_json(rt.api, errPtr); metadata != nil {
+			details = C.GoString(metadata)
+			C.velr_go_string_free(rt.api, metadata)
+		}
+	}
+	return newRuntimeError(code, rt.takeErr(errPtr), details)
 }
 
 // nativeQueryControl keeps context cancellation active for all live result
@@ -1026,7 +1051,7 @@ func (rt *nativeRuntime) newQueryControl(ctx context.Context) (*nativeQueryContr
 		return nil, newError(errArg, "query context must not be nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, contextError(err)
 	}
 	deadline, hasDeadline := ctx.Deadline()
 	if ctx.Done() == nil && !hasDeadline {
@@ -1039,11 +1064,11 @@ func (rt *nativeRuntime) newQueryControl(ctx context.Context) (*nativeQueryContr
 	if hasDeadline {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, context.DeadlineExceeded
+			return nil, contextError(context.DeadlineExceeded)
 		}
 		timeout = C.uint64_t(remaining.Nanoseconds())
 	}
-	ptr := C.velr_go_query_control_new(&rt.api, timeout)
+	ptr := C.velr_go_query_control_new(rt.api, timeout)
 	if ptr == nil {
 		return nil, newError(errErr, "could not create query cancellation control")
 	}
@@ -1054,7 +1079,7 @@ func (rt *nativeRuntime) newQueryControl(ctx context.Context) (*nativeQueryContr
 		// The engine enforces the deadline and reports it distinctly. A
 		// context canceled before its deadline sends a manual cancellation.
 		if ctx.Err() == context.Canceled {
-			C.velr_go_query_control_cancel(&rt.api, ptr)
+			C.velr_go_query_control_cancel(rt.api, ptr)
 		}
 		close(done)
 	})
@@ -1062,15 +1087,22 @@ func (rt *nativeRuntime) newQueryControl(ctx context.Context) (*nativeQueryContr
 }
 
 func (rt *nativeRuntime) supportsQueryControl() bool {
-	return C.velr_go_has_query_control(&rt.api) != 0
+	return C.velr_go_has_query_control(rt.api) != 0
 }
 
 // Observe a manual cancellation even when the context callback has not yet run.
 // Deadline errors are reported separately by the engine's deadline.
 func (c *nativeQueryControl) signal() {
 	if c != nil && c.ctx.Err() == context.Canceled {
-		C.velr_go_query_control_cancel(&c.rt.api, c.ptr)
+		C.velr_go_query_control_cancel(c.rt.api, c.ptr)
 	}
+}
+
+func (c *nativeQueryControl) context() context.Context {
+	if c == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 func (c *nativeQueryControl) retain() *nativeQueryControl {
@@ -1087,14 +1119,14 @@ func (c *nativeQueryControl) release() {
 	if !c.stop() {
 		<-c.done
 	}
-	C.velr_go_query_control_free(&c.rt.api, c.ptr)
+	C.velr_go_query_control_free(c.rt.api, c.ptr)
 }
 
 func (rt *nativeRuntime) copyOwnedBytes(ptr *C.uint8_t, length C.size_t, what string) ([]byte, error) {
 	n := int(length)
 	if length > C.size_t(^uint(0)>>1) {
 		if ptr != nil {
-			C.velr_go_free(&rt.api, ptr, length)
+			C.velr_go_free(rt.api, ptr, length)
 		}
 		return nil, fmt.Errorf("%s is too large", what)
 	}
@@ -1104,7 +1136,7 @@ func (rt *nativeRuntime) copyOwnedBytes(ptr *C.uint8_t, length C.size_t, what st
 		}
 		return nil, fmt.Errorf("%s returned null pointer with non-zero length", what)
 	}
-	defer C.velr_go_free(&rt.api, ptr, length)
+	defer C.velr_go_free(rt.api, ptr, length)
 	data := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n)
 	out := make([]byte, n)
 	copy(out, data)
@@ -1200,14 +1232,14 @@ type rawQueryOptions struct {
 
 func (q *rawQueryOptions) close() {
 	if q != nil && q.params != nil {
-		C.velr_go_query_params_free(&q.rt.api, q.params)
+		C.velr_go_query_params_free(q.rt.api, q.params)
 		q.params = nil
 	}
 }
 
 func (rt *nativeRuntime) makeQueryOptions(opts QueryOptions, cypher string) (*rawQueryOptions, error) {
 	if opts.HasMaxResultRows && opts.MaxResultRows < 0 {
-		return nil, fmt.Errorf("max result rows cannot be negative")
+		return nil, argumentErrorf("max result rows cannot be negative")
 	}
 
 	raw := &rawQueryOptions{rt: rt}
@@ -1223,10 +1255,10 @@ func (rt *nativeRuntime) makeQueryOptions(opts QueryOptions, cypher string) (*ra
 
 	rowMapHints, err := rt.rowMapColumnHintsForCypher(cypher, opts.Params)
 	if err != nil {
-		return nil, err
+		return nil, argumentError(err)
 	}
 
-	params := C.velr_go_query_params_new(&rt.api)
+	params := C.velr_go_query_params_new(rt.api)
 	if params == nil {
 		return nil, newError(errErr, "velr_query_params_new returned null")
 	}
@@ -1237,7 +1269,7 @@ func (rt *nativeRuntime) makeQueryOptions(opts QueryOptions, cypher string) (*ra
 		columns, hasColumns := rowMapHints[name]
 		if err := rt.setParam(params, name, value, columns, hasColumns); err != nil {
 			raw.close()
-			return nil, err
+			return nil, argumentError(err)
 		}
 	}
 	return raw, nil
@@ -1245,10 +1277,10 @@ func (rt *nativeRuntime) makeQueryOptions(opts QueryOptions, cypher string) (*ra
 
 func validateQueryParamName(name string) error {
 	if name == "" {
-		return fmt.Errorf("query parameter name cannot be empty")
+		return argumentErrorf("query parameter name cannot be empty")
 	}
 	if strings.HasPrefix(name, "$") {
-		return fmt.Errorf("query parameter name should not include the leading '$'")
+		return argumentErrorf("query parameter name should not include the leading '$'")
 	}
 	return nil
 }
@@ -1267,64 +1299,64 @@ func (rt *nativeRuntime) setParam(params *C.velr_query_params, name string, valu
 	var errPtr *C.char
 	switch v := value.(type) {
 	case nil:
-		return rt.rcToErr(C.velr_go_query_params_set_null(&rt.api, params, nameView, &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_null(rt.api, params, nameView, &errPtr), errPtr)
 	case bool:
 		b := 0
 		if v {
 			b = 1
 		}
-		return rt.rcToErr(C.velr_go_query_params_set_bool(&rt.api, params, nameView, C.int(b), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_bool(rt.api, params, nameView, C.int(b), &errPtr), errPtr)
 	case int:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case int8:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case int16:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case int32:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case int64:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case uint:
 		if uint64(v) > math.MaxInt64 {
 			return fmt.Errorf("query parameter %q overflows int64", name)
 		}
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case uint8:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case uint16:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case uint32:
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case uint64:
 		if v > math.MaxInt64 {
 			return fmt.Errorf("query parameter %q overflows int64", name)
 		}
-		return rt.rcToErr(C.velr_go_query_params_set_i64(&rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case float32:
 		f := float64(v)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return fmt.Errorf("query parameter %q must be a finite float", name)
 		}
-		return rt.rcToErr(C.velr_go_query_params_set_f64(&rt.api, params, nameView, C.double(f), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_f64(rt.api, params, nameView, C.double(f), &errPtr), errPtr)
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("query parameter %q must be a finite float", name)
 		}
-		return rt.rcToErr(C.velr_go_query_params_set_f64(&rt.api, params, nameView, C.double(v), &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_f64(rt.api, params, nameView, C.double(v), &errPtr), errPtr)
 	case string:
 		valueView, freeValue, err := strviewFromString(v)
 		if err != nil {
 			return fmt.Errorf("query parameter %q: %w", name, err)
 		}
 		defer freeValue()
-		return rt.rcToErr(C.velr_go_query_params_set_text(&rt.api, params, nameView, valueView, &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_text(rt.api, params, nameView, valueView, &errPtr), errPtr)
 	case json.RawMessage:
 		if !json.Valid(v) {
 			return fmt.Errorf("query parameter %q contains invalid JSON", name)
 		}
 		valueView, freeValue := strviewFromBytes([]byte(v))
 		defer freeValue()
-		return rt.rcToErr(C.velr_go_query_params_set_json(&rt.api, params, nameView, valueView, &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_json(rt.api, params, nameView, valueView, &errPtr), errPtr)
 	default:
 		if rows, ok, err := rowMapsFromValue(value, hasRowMapColumns); err != nil {
 			return err
@@ -1338,7 +1370,7 @@ func (rt *nativeRuntime) setParam(params *C.velr_query_params, name string, valu
 		}
 		valueView, freeValue := strviewFromBytes(bytes)
 		defer freeValue()
-		return rt.rcToErr(C.velr_go_query_params_set_json(&rt.api, params, nameView, valueView, &errPtr), errPtr)
+		return rt.rcToErr(C.velr_go_query_params_set_json(rt.api, params, nameView, valueView, &errPtr), errPtr)
 	}
 }
 
@@ -1399,13 +1431,13 @@ func (rt *nativeRuntime) queryParamRowMapRequiredColumns(cypher, paramName strin
 
 	var outJSON *C.char
 	var errPtr *C.char
-	if err := rt.rcToErr(C.velr_go_query_param_row_map_required_columns(&rt.api, cypherView, paramNameView, &outJSON, &errPtr), errPtr); err != nil {
+	if err := rt.rcToErr(C.velr_go_query_param_row_map_required_columns(rt.api, cypherView, paramNameView, &outJSON, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 
 	var columns []string
 	if outJSON != nil {
-		defer C.velr_go_string_free(&rt.api, outJSON)
+		defer C.velr_go_string_free(rt.api, outJSON)
 		if err := json.Unmarshal([]byte(C.GoString(outJSON)), &columns); err != nil {
 			return nil, fmt.Errorf("row-map required columns did not decode: %w", err)
 		}
@@ -1600,7 +1632,7 @@ func (rt *nativeRuntime) setParamRowMapColumnsPacked(params *C.velr_query_params
 
 	var errPtr *C.char
 	err = rt.rcToErr(C.velr_go_query_params_set_row_map_packed_columns_u8_u32(
-		&rt.api,
+		rt.api,
 		params,
 		nameView,
 		C.size_t(len(rows)),
@@ -1875,7 +1907,7 @@ func pickOptions(options []QueryOptions) (QueryOptions, bool, error) {
 		return QueryOptions{}, false, nil
 	}
 	if len(options) > 1 {
-		return QueryOptions{}, false, fmt.Errorf("expected at most one QueryOptions value")
+		return QueryOptions{}, false, argumentErrorf("expected at most one QueryOptions value")
 	}
 	return options[0], true, nil
 }
@@ -1941,10 +1973,11 @@ type Cell struct {
 // Value converts the cell to a Go value.
 //
 // Null, bool, integer, double, and text cells become nil, bool, int64, float64,
-// and string. JSON cells use encoding/json default decoding, so JSON numbers
-// become float64 and large integers can lose precision. Invalid JSON is
-// returned as its string representation. Use Cell.Bytes with json.Decoder and
-// UseNumber for exact JSON integers, or AsProperty for typed graph values.
+// and string. JSON cells become maps, lists, and scalar Go values. JSON integer
+// tokens fitting int64 become int64, including nested values; decimal and
+// exponent tokens become float64. Numbers outside those ranges remain
+// json.Number. Invalid JSON is returned as its string representation.
+// Use AsProperty for typed graph values.
 func (c Cell) Value() any {
 	switch c.Type {
 	case Null:
@@ -1958,8 +1991,8 @@ func (c Cell) Value() any {
 	case Text:
 		return string(c.Bytes)
 	case JSON:
-		var out any
-		if err := json.Unmarshal(c.Bytes, &out); err != nil {
+		out, err := decodeCellJSON(c.Bytes)
+		if err != nil {
 			return string(c.Bytes)
 		}
 		return out
@@ -1972,7 +2005,7 @@ func (c Cell) Value() any {
 // Other cell kinds return a conversion error.
 func (c Cell) AsBool() (bool, error) {
 	if c.Type != Bool {
-		return false, fmt.Errorf("cannot convert %s cell to bool", c.Type)
+		return false, argumentErrorf("cannot convert %s cell to bool", c.Type)
 	}
 	return c.Int64 != 0, nil
 }
@@ -1981,7 +2014,7 @@ func (c Cell) AsBool() (bool, error) {
 // Other cell kinds return a conversion error.
 func (c Cell) AsInt64() (int64, error) {
 	if c.Type != Int64 {
-		return 0, fmt.Errorf("cannot convert %s cell to int64", c.Type)
+		return 0, argumentErrorf("cannot convert %s cell to int64", c.Type)
 	}
 	return c.Int64, nil
 }
@@ -1990,7 +2023,7 @@ func (c Cell) AsInt64() (int64, error) {
 // Other cell kinds return a conversion error.
 func (c Cell) AsFloat64() (float64, error) {
 	if c.Type != Double {
-		return 0, fmt.Errorf("cannot convert %s cell to float64", c.Type)
+		return 0, argumentErrorf("cannot convert %s cell to float64", c.Type)
 	}
 	return c.Float64, nil
 }
@@ -1999,7 +2032,7 @@ func (c Cell) AsFloat64() (float64, error) {
 // Other cell kinds return a conversion error.
 func (c Cell) AsString() (string, error) {
 	if c.Type != Text && c.Type != JSON {
-		return "", fmt.Errorf("cannot convert %s cell to string", c.Type)
+		return "", argumentErrorf("cannot convert %s cell to string", c.Type)
 	}
 	return string(c.Bytes), nil
 }
@@ -2018,9 +2051,9 @@ func (c Cell) String() string {
 // Non-JSON cells, invalid JSON, or incompatible destinations return an error.
 func (c Cell) DecodeJSON(out any) error {
 	if c.Type != JSON {
-		return fmt.Errorf("cannot decode %s cell as JSON", c.Type)
+		return argumentErrorf("cannot decode %s cell as JSON", c.Type)
 	}
-	return json.Unmarshal(c.Bytes, out)
+	return argumentError(json.Unmarshal(c.Bytes, out))
 }
 
 // AssignTo assigns this cell to a non-nil destination pointer. Supported
@@ -2030,11 +2063,11 @@ func (c Cell) DecodeJSON(out any) error {
 // Invalid targets or incompatible kinds return an error.
 func (c Cell) AssignTo(dest any) error {
 	if dest == nil {
-		return fmt.Errorf("scan destination must be a non-nil pointer")
+		return argumentErrorf("scan destination must be a non-nil pointer")
 	}
 	rv := reflect.ValueOf(dest)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return fmt.Errorf("scan destination must be a non-nil pointer")
+		return argumentErrorf("scan destination must be a non-nil pointer")
 	}
 
 	switch ptr := dest.(type) {
@@ -2044,47 +2077,47 @@ func (c Cell) AssignTo(dest any) error {
 	case *PropertyValue:
 		value, err := c.AsPropertyValue()
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 		*ptr = value
 		return nil
 	case *Node:
 		value, err := c.AsProperty()
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 		node, ok := value.(Node)
 		if !ok {
-			return fmt.Errorf("cannot convert %s cell to Node", c.Type)
+			return argumentErrorf("cannot convert %s cell to Node", c.Type)
 		}
 		*ptr = node
 		return nil
 	case *Relationship:
 		value, err := c.AsProperty()
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 		relationship, ok := value.(Relationship)
 		if !ok {
-			return fmt.Errorf("cannot convert %s cell to Relationship", c.Type)
+			return argumentErrorf("cannot convert %s cell to Relationship", c.Type)
 		}
 		*ptr = relationship
 		return nil
 	case *Path:
 		value, err := c.AsProperty()
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 		path, ok := value.(Path)
 		if !ok {
-			return fmt.Errorf("cannot convert %s cell to Path", c.Type)
+			return argumentErrorf("cannot convert %s cell to Path", c.Type)
 		}
 		*ptr = path
 		return nil
 	case *GeoJSON:
 		value, err := c.AsProperty()
 		if err != nil {
-			return err
+			return argumentError(err)
 		}
 		switch spatial := value.(type) {
 		case GeoJSON:
@@ -2096,7 +2129,7 @@ func (c Cell) AssignTo(dest any) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("cannot convert %s cell to GeoJSON", c.Type)
+		return argumentErrorf("cannot convert %s cell to GeoJSON", c.Type)
 	case *bool:
 		value, err := c.AsBool()
 		if err != nil {
@@ -2134,18 +2167,18 @@ func (c Cell) AssignTo(dest any) error {
 		return nil
 	case *[]byte:
 		if c.Type != Text && c.Type != JSON {
-			return fmt.Errorf("cannot convert %s cell to []byte", c.Type)
+			return argumentErrorf("cannot convert %s cell to []byte", c.Type)
 		}
 		*ptr = append((*ptr)[:0], c.Bytes...)
 		return nil
 	case *json.RawMessage:
 		if c.Type != JSON {
-			return fmt.Errorf("cannot convert %s cell to json.RawMessage", c.Type)
+			return argumentErrorf("cannot convert %s cell to json.RawMessage", c.Type)
 		}
 		*ptr = append((*ptr)[:0], c.Bytes...)
 		return nil
 	default:
-		return fmt.Errorf("unsupported scan destination %T", dest)
+		return argumentErrorf("unsupported scan destination %T", dest)
 	}
 }
 
@@ -2154,11 +2187,11 @@ func (c Cell) AssignTo(dest any) error {
 // or incompatible value types return an error; earlier assignments may remain.
 func Scan(row []Cell, dest ...any) error {
 	if len(row) != len(dest) {
-		return fmt.Errorf("scan expected %d destinations for %d cells", len(row), len(dest))
+		return argumentErrorf("scan expected %d destinations, got %d", len(row), len(dest))
 	}
 	for i, cell := range row {
 		if err := cell.AssignTo(dest[i]); err != nil {
-			return fmt.Errorf("scan column %d: %w", i, err)
+			return argumentErrorf("scan column %d: %w", i, err)
 		}
 	}
 	return nil
@@ -2196,14 +2229,16 @@ func cellFromRaw(raw C.velr_cell) (Cell, error) {
 	}
 }
 
-// DB is a Velr database connection. Use it and its handles from one goroutine
-// at a time. Keep it open until its transactions, streams, tables, row cursors,
-// and explain traces have been explicitly closed.
+// DB is a Velr database connection. Operations on it and its result handles
+// are serialized and may be called from multiple goroutines. Close an active
+// stream or transaction before starting another operation on the connection;
+// conflicting operations return ErrConnBusy. Close invalidates descendants
+// and waits for any native call already in progress. Native resources remain
+// alive until dependent result handles close.
 type DB struct {
-	rt     *nativeRuntime
-	mu     sync.Mutex
-	ptr    *C.velr_db
-	closed bool
+	rt  *nativeRuntime
+	h   *nativeHandle
+	ptr *C.velr_db
 }
 
 // CreateOptions configures a new Velr database.
@@ -2238,7 +2273,7 @@ func create(path *string, options CreateOptions) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if C.velr_go_has_create(&rt.api) == 0 {
+	if C.velr_go_has_create(rt.api) == 0 {
 		return nil, errors.New("loaded Velr runtime does not expose velr_create")
 	}
 	var cpath *C.char
@@ -2262,7 +2297,7 @@ func create(path *string, options CreateOptions) (*DB, error) {
 	}
 	var out *C.velr_db
 	var errPtr *C.char
-	rc := C.velr_go_create(&rt.api, cpath, unsafe.SliceData(names), C.size_t(len(names)), &out, &errPtr)
+	rc := C.velr_go_create(rt.api, cpath, unsafe.SliceData(names), C.size_t(len(names)), &out, &errPtr)
 	if err := rt.rcToErr(rc, errPtr); err != nil {
 		return nil, err
 	}
@@ -2305,7 +2340,7 @@ func open(path *string) (*DB, error) {
 
 	var out *C.velr_db
 	var errPtr *C.char
-	if err := rt.rcToErr(C.velr_go_open(&rt.api, cpath, &out, &errPtr), errPtr); err != nil {
+	if err := rt.rcToErr(C.velr_go_open(rt.api, cpath, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -2333,7 +2368,7 @@ func OpenReadonly(path string) (*DB, error) {
 
 	var out *C.velr_db
 	var errPtr *C.char
-	if err := rt.rcToErr(C.velr_go_open_existing_readonly(&rt.api, cpath, &out, &errPtr), errPtr); err != nil {
+	if err := rt.rcToErr(C.velr_go_open_existing_readonly(rt.api, cpath, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -2342,8 +2377,94 @@ func OpenReadonly(path string) (*DB, error) {
 	return newDB(rt, out), nil
 }
 
+// Extension configures a trusted native library to load into a database connection.
+type Extension struct {
+	// Path is the absolute path to the extension library.
+	Path string
+	// MemoryLimitBytes is the positive budget passed to the extension.
+	MemoryLimitBytes uint
+}
+
+// OpenWithExtensions is like Open with native extensions registered on the new connection.
+func OpenWithExtensions(path string, extensions ...Extension) (*DB, error) {
+	if len(extensions) == 0 {
+		return Open(path)
+	}
+	return openWithExtensions(&path, false, extensions)
+}
+
+// OpenInMemoryWithExtensions is like OpenInMemory with native extensions registered on the new connection.
+func OpenInMemoryWithExtensions(extensions ...Extension) (*DB, error) {
+	if len(extensions) == 0 {
+		return OpenInMemory()
+	}
+	return openWithExtensions(nil, false, extensions)
+}
+
+// OpenReadonlyWithExtensions is like OpenReadonly with native extensions registered on the new connection.
+func OpenReadonlyWithExtensions(path string, extensions ...Extension) (*DB, error) {
+	if len(extensions) == 0 {
+		return OpenReadonly(path)
+	}
+	return openWithExtensions(&path, true, extensions)
+}
+
+func openWithExtensions(path *string, readonly bool, extensions []Extension) (*DB, error) {
+	var cpath *C.char
+	if path != nil {
+		native, free, err := cString(*path, "database path")
+		if err != nil {
+			return nil, err
+		}
+		defer free()
+		cpath = native
+	}
+	configs := make([]C.velr_extension_config, len(extensions))
+	for i, extension := range extensions {
+		if !filepath.IsAbs(extension.Path) {
+			return nil, argumentErrorf("extension %d requires an absolute path", i)
+		}
+		if extension.MemoryLimitBytes == 0 {
+			return nil, argumentErrorf("extension %d requires a positive memory limit", i)
+		}
+		native, free, err := cString(extension.Path, "extension path")
+		if err != nil {
+			return nil, err
+		}
+		defer free()
+		configs[i] = C.velr_extension_config{path: native, memory_limit_bytes: C.size_t(extension.MemoryLimitBytes)}
+	}
+
+	rt, err := runtimeAPI()
+	if err != nil {
+		return nil, err
+	}
+	mode := C.int(0)
+	symbol := "velr_open_with_extensions"
+	if readonly {
+		mode = 1
+		symbol = "velr_open_existing_readonly_with_extensions"
+	}
+	opener := C.velr_go_extension_opener(rt.api, mode)
+	if opener == nil {
+		return nil, newError(errErr, "runtime does not support "+symbol)
+	}
+	var out *C.velr_db
+	var errPtr *C.char
+	rc := C.velr_go_open_with_extensions(opener, cpath, unsafe.SliceData(configs), C.size_t(len(configs)), &out, &errPtr)
+	if err := rt.rcToErr(rc, errPtr); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, newError(errErr, symbol+" returned null database")
+	}
+	return newDB(rt, out), nil
+}
+
 func newDB(rt *nativeRuntime, ptr *C.velr_db) *DB {
-	db := &DB{rt: rt, ptr: ptr}
+	conn := &nativeConnection{}
+	h := newNativeHandle(conn, nil, func() { C.velr_go_close(rt.api, ptr) })
+	db := &DB{rt: rt, ptr: ptr, h: h}
 	runtime.SetFinalizer(db, (*DB).finalize)
 	return db
 }
@@ -2353,28 +2474,32 @@ func (db *DB) finalize() {
 }
 
 func (db *DB) dbPtr() (*C.velr_db, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed || db.ptr == nil {
-		return nil, newError(errState, "Velr connection is closed")
+	return db.dbPtrContext(context.Background())
+}
+
+func (db *DB) dbPtrContext(ctx context.Context) (*C.velr_db, error) {
+	if err := db.h.acquireContext(ctx, "connection"); err != nil {
+		return nil, err
+	}
+	if db.h.conn.streams != 0 || db.h.conn.txs != 0 {
+		db.h.unlock(db)
+		return nil, busyError("close the active stream or transaction before using the connection")
 	}
 	return db.ptr, nil
 }
 
-// Close closes the database connection. It is safe to call more than once.
+// Close invalidates the connection and all dependent handles. It waits for
+// native work already in progress. Close dependent handles to release their
+// native resources; the connection stays allocated until they close. Repeated
+// calls are safe. Owned ExplainTrace values remain usable independently.
 func (db *DB) Close() error {
-	db.mu.Lock()
-	ptr := db.ptr
-	if db.closed || ptr == nil {
-		db.mu.Unlock()
+	if db.h == nil {
 		return nil
 	}
-	db.closed = true
-	db.ptr = nil
-	db.mu.Unlock()
-
+	db.h.conn.mu.Lock()
+	defer db.h.unlock(db)
 	runtime.SetFinalizer(db, nil)
-	C.velr_go_close(&db.rt.api, ptr)
+	db.h.closeLocked()
 	return nil
 }
 
@@ -2384,9 +2509,10 @@ func (db *DB) SchemaVersion() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer db.h.unlock(db)
 	var out C.int32_t
 	var errPtr *C.char
-	if err := db.rt.rcToErr(C.velr_go_schema_version(&db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := db.rt.rcToErr(C.velr_go_schema_version(db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return 0, err
 	}
 	return int(out), nil
@@ -2398,9 +2524,10 @@ func (db *DB) CurrentSchemaVersion() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer db.h.unlock(db)
 	var out C.int32_t
 	var errPtr *C.char
-	if err := db.rt.rcToErr(C.velr_go_current_schema_version(&db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := db.rt.rcToErr(C.velr_go_current_schema_version(db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return 0, err
 	}
 	return int(out), nil
@@ -2412,9 +2539,10 @@ func (db *DB) NeedsMigration() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer db.h.unlock(db)
 	var out C.int
 	var errPtr *C.char
-	if err := db.rt.rcToErr(C.velr_go_needs_migration(&db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := db.rt.rcToErr(C.velr_go_needs_migration(db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return false, err
 	}
 	return out != 0, nil
@@ -2429,18 +2557,19 @@ func (db *DB) InlineEdgeProperties() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if C.velr_go_has_inline_edge_properties(&db.rt.api) == 0 {
+	defer db.h.unlock(db)
+	if C.velr_go_has_inline_edge_properties(db.rt.api) == 0 {
 		return nil, errors.New("loaded Velr runtime does not expose velr_inline_edge_properties_json")
 	}
 	var out, errPtr *C.char
-	rc := C.velr_go_inline_edge_properties_json(&db.rt.api, ptr, &out, &errPtr)
+	rc := C.velr_go_inline_edge_properties_json(db.rt.api, ptr, &out, &errPtr)
 	if err := db.rt.rcToErr(rc, errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return nil, newError(errErr, "velr_inline_edge_properties_json returned null")
 	}
-	defer C.velr_go_string_free(&db.rt.api, out)
+	defer C.velr_go_string_free(db.rt.api, out)
 	var names []string
 	if err := json.Unmarshal([]byte(C.GoString(out)), &names); err != nil {
 		return nil, fmt.Errorf("decode inline edge properties: %w", err)
@@ -2484,12 +2613,13 @@ func (db *DB) Migrate() (MigrationReport, error) {
 	if err != nil {
 		return MigrationReport{}, err
 	}
+	defer db.h.unlock(db)
 	var raw C.velr_migration_report
 	var errPtr *C.char
-	if err := db.rt.rcToErr(C.velr_go_migrate(&db.rt.api, ptr, &raw, &errPtr), errPtr); err != nil {
+	if err := db.rt.rcToErr(C.velr_go_migrate(db.rt.api, ptr, &raw, &errPtr), errPtr); err != nil {
 		return MigrationReport{}, err
 	}
-	defer C.velr_go_migration_report_clear(&db.rt.api, &raw)
+	defer C.velr_go_migration_report_clear(db.rt.api, &raw)
 
 	stepsText := ""
 	if raw.steps != nil {
@@ -2522,8 +2652,9 @@ func (db *DB) Vacuum() error {
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	var errPtr *C.char
-	return db.rt.rcToErr(C.velr_go_vacuum(&db.rt.api, ptr, &errPtr), errPtr)
+	return db.rt.rcToErr(C.velr_go_vacuum(db.rt.api, ptr, &errPtr), errPtr)
 }
 
 // RegisterVectorEmbedder registers or replaces a named vector embedding callback.
@@ -2544,6 +2675,7 @@ func (db *DB) RegisterVectorEmbedder(name string, embedder VectorEmbedder) error
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	if strings.TrimSpace(name) == "" {
 		return newError(errArg, "vector embedder name cannot be empty")
 	}
@@ -2559,7 +2691,7 @@ func (db *DB) RegisterVectorEmbedder(name string, embedder VectorEmbedder) error
 
 	handle := cgo.NewHandle(embedder)
 	var errPtr *C.char
-	err = db.rt.rcToErr(C.velr_go_register_vector_embedder(&db.rt.api, ptr, nameView, C.uintptr_t(handle), &errPtr), errPtr)
+	err = db.rt.rcToErr(C.velr_go_register_vector_embedder(db.rt.api, ptr, nameView, C.uintptr_t(handle), &errPtr), errPtr)
 	// The native runtime owns the handle after this call. On validation failure
 	// it calls velrGoVectorEmbedderFree before returning.
 	return err
@@ -2579,10 +2711,11 @@ func (db *DB) Exec(cypher string, options ...QueryOptions) (*Stream, error) {
 // its results when finished. Check interruptions with errors.Is and
 // context.Canceled or context.DeadlineExceeded.
 func (db *DB) ExecContext(ctx context.Context, cypher string, options ...QueryOptions) (*Stream, error) {
-	ptr, err := db.dbPtr()
+	ptr, err := db.dbPtrContext(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer db.h.unlock(db)
 	control, err := db.rt.newQueryControl(ctx)
 	if err != nil {
 		return nil, err
@@ -2613,11 +2746,11 @@ func (db *DB) ExecContext(ctx context.Context, cypher string, options ...QueryOp
 	var errPtr *C.char
 	if control != nil {
 		control.signal()
-		err = db.rt.rcToErr(C.velr_go_exec_start_with_control(&db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_start_with_control(db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
 	} else if hasOpts {
-		err = db.rt.rcToErr(C.velr_go_exec_start_with_options(&db.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_start_with_options(db.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
 	} else {
-		err = db.rt.rcToErr(C.velr_go_exec_start(&db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_start(db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	}
 	if err != nil {
 		return nil, err
@@ -2625,7 +2758,7 @@ func (db *DB) ExecContext(ctx context.Context, cypher string, options ...QueryOp
 	if out == nil {
 		return nil, newError(errErr, "velr_exec_start returned null stream")
 	}
-	return newStream(db.rt, out, control.retain()), nil
+	return newStream(db.rt, out, control.retain(), db.h, db), nil
 }
 
 // ExecOne executes Cypher and requires exactly one result table. Zero or
@@ -2639,10 +2772,11 @@ func (db *DB) ExecOne(cypher string, options ...QueryOptions) (*Table, error) {
 // The context covers execution and row reads. Close the table when finished.
 // Check interruptions with errors.Is and context.Canceled or context.DeadlineExceeded.
 func (db *DB) ExecOneContext(ctx context.Context, cypher string, options ...QueryOptions) (*Table, error) {
-	ptr, err := db.dbPtr()
+	ptr, err := db.dbPtrContext(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer db.h.unlock(db)
 	control, err := db.rt.newQueryControl(ctx)
 	if err != nil {
 		return nil, err
@@ -2673,11 +2807,11 @@ func (db *DB) ExecOneContext(ctx context.Context, cypher string, options ...Quer
 	var errPtr *C.char
 	if control != nil {
 		control.signal()
-		err = db.rt.rcToErr(C.velr_go_exec_one_with_control(&db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_one_with_control(db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
 	} else if hasOpts {
-		err = db.rt.rcToErr(C.velr_go_exec_one_with_options(&db.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_one_with_options(db.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
 	} else {
-		err = db.rt.rcToErr(C.velr_go_exec_one(&db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_exec_one(db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	}
 	if err != nil {
 		return nil, err
@@ -2685,7 +2819,7 @@ func (db *DB) ExecOneContext(ctx context.Context, cypher string, options ...Quer
 	if out == nil {
 		return nil, newError(errErr, "velr_exec_one returned null table")
 	}
-	return newTable(db.rt, out, control.retain()), nil
+	return newTable(db.rt, out, control.retain(), db.h, db), nil
 }
 
 // Run executes Cypher and discards all result tables.
@@ -2696,10 +2830,11 @@ func (db *DB) Run(cypher string, options ...QueryOptions) error {
 // RunContext executes Cypher and discards the results.
 // An interrupted query reports context.Canceled or context.DeadlineExceeded via errors.Is.
 func (db *DB) RunContext(ctx context.Context, cypher string, options ...QueryOptions) error {
-	ptr, err := db.dbPtr()
+	ptr, err := db.dbPtrContext(ctx)
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	control, err := db.rt.newQueryControl(ctx)
 	if err != nil {
 		return err
@@ -2729,11 +2864,11 @@ func (db *DB) RunContext(ctx context.Context, cypher string, options ...QueryOpt
 	var errPtr *C.char
 	if control != nil {
 		control.signal()
-		err = db.rt.rcToErr(C.velr_go_run_with_control(&db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_run_with_control(db.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &errPtr), errPtr)
 	} else if hasOpts {
-		err = db.rt.rcToErr(C.velr_go_run_with_options(&db.rt.api, ptr, ccypher, &rawOpts.raw, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_run_with_options(db.rt.api, ptr, ccypher, &rawOpts.raw, &errPtr), errPtr)
 	} else {
-		err = db.rt.rcToErr(C.velr_go_run(&db.rt.api, ptr, ccypher, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_run(db.rt.api, ptr, ccypher, &errPtr), errPtr)
 	}
 	return err
 }
@@ -2782,8 +2917,9 @@ func (db *DB) BindArrowIPC(logical string, ipc []byte) error {
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	if len(ipc) == 0 {
-		return fmt.Errorf("Arrow IPC bytes cannot be empty")
+		return argumentErrorf("Arrow IPC bytes cannot be empty")
 	}
 	clogical, free, err := cString(logical, "logical table name")
 	if err != nil {
@@ -2791,7 +2927,7 @@ func (db *DB) BindArrowIPC(logical string, ipc []byte) error {
 	}
 	defer free()
 	var errPtr *C.char
-	return db.rt.rcToErr(C.velr_go_bind_arrow_ipc(&db.rt.api, ptr, clogical, (*C.uint8_t)(unsafe.Pointer(&ipc[0])), C.size_t(len(ipc)), &errPtr), errPtr)
+	return db.rt.rcToErr(C.velr_go_bind_arrow_ipc(db.rt.api, ptr, clogical, (*C.uint8_t)(unsafe.Pointer(&ipc[0])), C.size_t(len(ipc)), &errPtr), errPtr)
 }
 
 // BindArrow binds Arrow C Data Interface columns under a logical table name.
@@ -2804,6 +2940,7 @@ func (db *DB) BindArrow(logical string, columns []ArrowColumn) error {
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	return db.rt.bindArrow(ptr, nil, logical, columns)
 }
 
@@ -2816,6 +2953,7 @@ func (db *DB) BindArrowChunks(logical string, columns []ArrowColumnChunks) error
 	if err != nil {
 		return err
 	}
+	defer db.h.unlock(db)
 	return db.rt.bindArrowChunks(ptr, nil, logical, columns)
 }
 
@@ -2855,7 +2993,7 @@ type ArrowColumnChunks struct {
 
 func (rt *nativeRuntime) bindArrow(db *C.velr_db, tx *C.velr_tx, logical string, columns []ArrowColumn) error {
 	if len(columns) == 0 {
-		return fmt.Errorf("at least one Arrow column is required")
+		return argumentErrorf("at least one Arrow column is required")
 	}
 	clogical, freeLogical, err := cString(logical, "logical table name")
 	if err != nil {
@@ -2879,7 +3017,7 @@ func (rt *nativeRuntime) bindArrow(db *C.velr_db, tx *C.velr_tx, logical string,
 		if arraysMem != nil {
 			C.free(arraysMem)
 		}
-		return fmt.Errorf("failed to allocate Arrow pointer arrays")
+		return newError(errErr, "failed to allocate Arrow pointer arrays")
 	}
 	defer C.free(schemasMem)
 	defer C.free(arraysMem)
@@ -2890,10 +3028,10 @@ func (rt *nativeRuntime) bindArrow(db *C.velr_db, tx *C.velr_tx, logical string,
 	arrays := unsafe.Slice(arraysPtr, n)
 	for i, column := range columns {
 		if column.Schema == nil {
-			return fmt.Errorf("Arrow column %q schema pointer is nil", column.Name)
+			return argumentErrorf("Arrow column %q schema pointer is nil", column.Name)
 		}
 		if column.Array == nil {
-			return fmt.Errorf("Arrow column %q array pointer is nil", column.Name)
+			return argumentErrorf("Arrow column %q array pointer is nil", column.Name)
 		}
 		schemas[i] = (*C.struct_ArrowSchema)(column.Schema)
 		arrays[i] = (*C.struct_ArrowArray)(column.Array)
@@ -2901,9 +3039,9 @@ func (rt *nativeRuntime) bindArrow(db *C.velr_db, tx *C.velr_tx, logical string,
 
 	var errPtr *C.char
 	if db != nil {
-		err = rt.rcToErr(C.velr_go_bind_arrow(&rt.api, db, clogical, schemasPtr, arraysPtr, names, C.size_t(n), &errPtr), errPtr)
+		err = rt.rcToErr(C.velr_go_bind_arrow(rt.api, db, clogical, schemasPtr, arraysPtr, names, C.size_t(n), &errPtr), errPtr)
 	} else {
-		err = rt.rcToErr(C.velr_go_tx_bind_arrow(&rt.api, tx, clogical, schemasPtr, arraysPtr, names, C.size_t(n), &errPtr), errPtr)
+		err = rt.rcToErr(C.velr_go_tx_bind_arrow(rt.api, tx, clogical, schemasPtr, arraysPtr, names, C.size_t(n), &errPtr), errPtr)
 	}
 	runtime.KeepAlive(columns)
 	return err
@@ -2911,7 +3049,7 @@ func (rt *nativeRuntime) bindArrow(db *C.velr_db, tx *C.velr_tx, logical string,
 
 func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical string, columns []ArrowColumnChunks) error {
 	if len(columns) == 0 {
-		return fmt.Errorf("at least one Arrow column is required")
+		return argumentErrorf("at least one Arrow column is required")
 	}
 	clogical, freeLogical, err := cString(logical, "logical table name")
 	if err != nil {
@@ -2928,7 +3066,7 @@ func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical s
 	n := len(columns)
 	colsMem := C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.velr_arrow_chunks{})))
 	if colsMem == nil {
-		return fmt.Errorf("failed to allocate Arrow chunk descriptors")
+		return newError(errErr, "failed to allocate Arrow chunk descriptors")
 	}
 	defer C.free(colsMem)
 	rawColsPtr := (*C.velr_arrow_chunks)(colsMem)
@@ -2943,7 +3081,7 @@ func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical s
 
 	for i, column := range columns {
 		if len(column.Chunks) == 0 {
-			return fmt.Errorf("Arrow column %q has no chunks", column.Name)
+			return argumentErrorf("Arrow column %q has no chunks", column.Name)
 		}
 		chunkCount := len(column.Chunks)
 		schemasMem := C.malloc(C.size_t(chunkCount) * C.size_t(unsafe.Sizeof(uintptr(0))))
@@ -2955,7 +3093,7 @@ func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical s
 			if arraysMem != nil {
 				C.free(arraysMem)
 			}
-			return fmt.Errorf("failed to allocate Arrow chunk pointer arrays")
+			return newError(errErr, "failed to allocate Arrow chunk pointer arrays")
 		}
 		frees = append(frees, func() {
 			C.free(schemasMem)
@@ -2967,10 +3105,10 @@ func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical s
 		arrays := unsafe.Slice(arraysPtr, chunkCount)
 		for j, chunk := range column.Chunks {
 			if chunk.Schema == nil {
-				return fmt.Errorf("Arrow column %q chunk %d schema pointer is nil", column.Name, j)
+				return argumentErrorf("Arrow column %q chunk %d schema pointer is nil", column.Name, j)
 			}
 			if chunk.Array == nil {
-				return fmt.Errorf("Arrow column %q chunk %d array pointer is nil", column.Name, j)
+				return argumentErrorf("Arrow column %q chunk %d array pointer is nil", column.Name, j)
 			}
 			schemas[j] = (*C.struct_ArrowSchema)(chunk.Schema)
 			arrays[j] = (*C.struct_ArrowArray)(chunk.Array)
@@ -2982,9 +3120,9 @@ func (rt *nativeRuntime) bindArrowChunks(db *C.velr_db, tx *C.velr_tx, logical s
 
 	var errPtr *C.char
 	if db != nil {
-		err = rt.rcToErr(C.velr_go_bind_arrow_chunks(&rt.api, db, clogical, rawColsPtr, names, C.size_t(n), &errPtr), errPtr)
+		err = rt.rcToErr(C.velr_go_bind_arrow_chunks(rt.api, db, clogical, rawColsPtr, names, C.size_t(n), &errPtr), errPtr)
 	} else {
-		err = rt.rcToErr(C.velr_go_tx_bind_arrow_chunks(&rt.api, tx, clogical, rawColsPtr, names, C.size_t(n), &errPtr), errPtr)
+		err = rt.rcToErr(C.velr_go_tx_bind_arrow_chunks(rt.api, tx, clogical, rawColsPtr, names, C.size_t(n), &errPtr), errPtr)
 	}
 	runtime.KeepAlive(columns)
 	return err
@@ -3009,7 +3147,7 @@ func arrowNameViewsFromChunkColumns(columns []ArrowColumnChunks) (*C.velr_strvie
 func arrowNameViews(names []string) (*C.velr_strview, func(), error) {
 	mem := C.malloc(C.size_t(len(names)) * C.size_t(unsafe.Sizeof(C.velr_strview{})))
 	if mem == nil {
-		return nil, nil, fmt.Errorf("failed to allocate Arrow column names")
+		return nil, nil, newError(errErr, "failed to allocate Arrow column names")
 	}
 	viewsPtr := (*C.velr_strview)(mem)
 	views := unsafe.Slice(viewsPtr, len(names))
@@ -3023,7 +3161,7 @@ func arrowNameViews(names []string) (*C.velr_strview, func(), error) {
 	for i, name := range names {
 		if name == "" {
 			freeAll()
-			return nil, nil, fmt.Errorf("Arrow column name at index %d is empty", i)
+			return nil, nil, argumentErrorf("Arrow column name at index %d is empty", i)
 		}
 		view, free, err := strviewFromString(name)
 		if err != nil {
@@ -3042,36 +3180,42 @@ func (db *DB) BeginTx() (*Tx, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer db.h.unlock(db)
 	var out *C.velr_tx
 	var errPtr *C.char
-	if err := db.rt.rcToErr(C.velr_go_tx_begin(&db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := db.rt.rcToErr(C.velr_go_tx_begin(db.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return nil, newError(errErr, "velr_tx_begin returned null transaction")
 	}
-	return newTx(db.rt, out), nil
+	return newTx(db.rt, out, db.h, db), nil
 }
 
 // Transaction runs fn, committing on nil and rolling back on an error or
-// panic. The callback must not commit or roll back the transaction itself. Its
+// panic. The callback must not commit, roll back, or close the transaction itself. Its
 // result handles must be consumed and closed before it returns. Callback and
-// commit errors are returned; a panic propagates after rollback is attempted.
-func (db *DB) Transaction(fn func(*Tx) error) error {
+// commit errors are returned, joined with any rollback failure. A panic
+// propagates after cleanup. The transaction always closes; an escaped result
+// becomes unusable and must still be closed to release its resources.
+func (db *DB) Transaction(fn func(*Tx) error) (err error) {
 	tx, err := db.BeginTx()
 	if err != nil {
 		return err
 	}
+	defer tx.Close()
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback()
+			if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, ErrTxDone) {
+				err = errors.Join(err, fmt.Errorf("rollback transaction: %w", rollbackErr))
+			}
 		}
 	}()
-	if err := fn(tx); err != nil {
+	if err = fn(tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 	committed = true
@@ -3084,15 +3228,64 @@ func (db *DB) Explain(cypher string) (*ExplainTrace, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer db.h.unlock(db)
 	return db.explain(ptr, cypher, false)
 }
 
-// ExplainAnalyze executes the query and returns an analyzed explain trace.
+// ExplainWithParams builds an explain trace for cypher using the named values
+// in params. Parameter names omit the leading $. Values use the same supported
+// types as ExecOneWithParams. Close the returned owned trace when finished.
+// Invalid parameters, query planning failures, and runtimes without
+// parameterized explain support return an error. Explain does not execute the
+// query or accept cancellation controls.
+func (db *DB) ExplainWithParams(cypher string, params Params) (*ExplainTrace, error) {
+	ptr, err := db.dbPtr()
+	if err != nil {
+		return nil, err
+	}
+	defer db.h.unlock(db)
+	if C.velr_go_has_explain_with_params(db.rt.api) == 0 {
+		return nil, newError(errState, "loaded Velr runtime does not support parameterized explain")
+	}
+	ccypher, free, err := cString(cypher, "openCypher")
+	if err != nil {
+		return nil, err
+	}
+	defer free()
+	raw, err := db.rt.makeQueryOptions(QueryOptions{Params: params}, cypher)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.close()
+	if raw.params == nil {
+		// The parameterized explain ABI requires a parameter handle even for
+		// an empty map. Keep its planning path and feature prerequisites intact.
+		raw.params = C.velr_go_query_params_new(db.rt.api)
+		if raw.params == nil {
+			return nil, newError(errErr, "velr_query_params_new returned null")
+		}
+		raw.raw.params = raw.params
+	}
+	var out *C.velr_explain_trace
+	var errPtr *C.char
+	if err := db.rt.rcToErr(C.velr_go_explain_with_params(db.rt.api, ptr, ccypher, raw.raw.params, &out, &errPtr), errPtr); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, newError(errErr, "parameterized explain returned null trace")
+	}
+	return newExplainTrace(db.rt, out), nil
+}
+
+// ExplainAnalyze executes the query while tracing its plan, then rolls back
+// changes made during tracing. The trace contains plan information without
+// actual execution timings or row counts. Close the returned trace when done.
 func (db *DB) ExplainAnalyze(cypher string) (*ExplainTrace, error) {
 	ptr, err := db.dbPtr()
 	if err != nil {
 		return nil, err
 	}
+	defer db.h.unlock(db)
 	return db.explain(ptr, cypher, true)
 }
 
@@ -3106,9 +3299,9 @@ func (db *DB) explain(ptr *C.velr_db, cypher string, analyze bool) (*ExplainTrac
 	var out *C.velr_explain_trace
 	var errPtr *C.char
 	if analyze {
-		err = db.rt.rcToErr(C.velr_go_explain_analyze(&db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_explain_analyze(db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	} else {
-		err = db.rt.rcToErr(C.velr_go_explain(&db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = db.rt.rcToErr(C.velr_go_explain(db.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	}
 	if err != nil {
 		return nil, err
@@ -3123,15 +3316,19 @@ func (db *DB) explain(ptr *C.velr_db, cypher string, analyze bool) (*ExplainTrac
 // produced table and its cursors, then close the stream. Execution can fail
 // while advancing tables or fetching rows.
 type Stream struct {
-	control *nativeQueryControl
 	rt      *nativeRuntime
-	mu      sync.Mutex
+	h       *nativeHandle
 	ptr     *C.velr_stream
-	closed  bool
+	control *nativeQueryControl
+	owner   any
 }
 
-func newStream(rt *nativeRuntime, ptr *C.velr_stream, control *nativeQueryControl) *Stream {
-	stream := &Stream{control: control, rt: rt, ptr: ptr}
+func newStream(rt *nativeRuntime, ptr *C.velr_stream, control *nativeQueryControl, parent *nativeHandle, owner any) *Stream {
+	conn := parent.conn
+	h := newNativeHandle(conn, parent, func() { C.velr_go_exec_close(rt.api, ptr); control.release() })
+	conn.streams++
+	h.onRelease = func() { conn.streams-- }
+	stream := &Stream{control: control, rt: rt, ptr: ptr, h: h, owner: owner}
 	runtime.SetFinalizer(stream, (*Stream).finalize)
 	return stream
 }
@@ -3141,10 +3338,8 @@ func (s *Stream) finalize() {
 }
 
 func (s *Stream) streamPtr() (*C.velr_stream, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.ptr == nil {
-		return nil, newError(errState, "Velr stream is closed")
+	if err := s.h.acquireContext(s.control.context(), "stream"); err != nil {
+		return nil, err
 	}
 	return s.ptr, nil
 }
@@ -3156,11 +3351,12 @@ func (s *Stream) NextTable() (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer s.h.unlock(s)
 	var out *C.velr_table
 	var has C.int
 	var errPtr *C.char
 	s.control.signal()
-	if err := s.rt.rcToErr(C.velr_go_stream_next_table(&s.rt.api, ptr, &out, &has, &errPtr), errPtr); err != nil {
+	if err := s.rt.rcToErr(C.velr_go_stream_next_table(s.rt.api, ptr, &out, &has, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if has == 0 {
@@ -3169,23 +3365,21 @@ func (s *Stream) NextTable() (*Table, error) {
 	if out == nil {
 		return nil, newError(errErr, "stream returned null table")
 	}
-	return newTable(s.rt, out, s.control.retain()), nil
+	return newTable(s.rt, out, s.control.retain(), s.h, s), nil
 }
 
-// Close releases the stream. It is safe to call more than once.
+// Close invalidates the stream and its tables and cursors. Close those handles
+// to release their native resources and finish native stream cleanup. Repeated
+// calls are safe.
 func (s *Stream) Close() error {
-	s.mu.Lock()
-	ptr := s.ptr
-	if s.closed || ptr == nil {
-		s.mu.Unlock()
+	if s.h == nil {
 		return nil
 	}
-	s.closed = true
-	s.ptr = nil
-	s.mu.Unlock()
+	s.h.conn.mu.Lock()
+	defer s.h.unlock(s)
 	runtime.SetFinalizer(s, nil)
-	C.velr_go_exec_close(&s.rt.api, ptr)
-	s.control.release()
+	s.h.closeLocked()
+	s.owner = nil
 	return nil
 }
 
@@ -3193,16 +3387,17 @@ func (s *Stream) Close() error {
 // and stream alive while using it. Close row cursors before the table, then
 // close the table explicitly. Collected cells and Go values own their data.
 type Table struct {
-	control     *nativeQueryControl
 	rt          *nativeRuntime
-	mu          sync.Mutex
+	h           *nativeHandle
 	ptr         *C.velr_table
-	closed      bool
+	control     *nativeQueryControl
+	owner       any
 	columnNames []string
 }
 
-func newTable(rt *nativeRuntime, ptr *C.velr_table, control *nativeQueryControl) *Table {
-	table := &Table{control: control, rt: rt, ptr: ptr}
+func newTable(rt *nativeRuntime, ptr *C.velr_table, control *nativeQueryControl, parent *nativeHandle, owner any) *Table {
+	h := newNativeHandle(parent.conn, parent, func() { C.velr_go_table_close(rt.api, ptr); control.release() })
+	table := &Table{control: control, rt: rt, ptr: ptr, h: h, owner: owner}
 	runtime.SetFinalizer(table, (*Table).finalize)
 	return table
 }
@@ -3212,28 +3407,28 @@ func (t *Table) finalize() {
 }
 
 func (t *Table) tablePtr() (*C.velr_table, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed || t.ptr == nil {
-		return nil, newError(errState, "Velr table is closed")
+	return t.tablePtrContext(context.Background())
+}
+
+func (t *Table) tablePtrContext(ctx context.Context) (*C.velr_table, error) {
+	if err := t.h.acquireContext(ctx, "table"); err != nil {
+		return nil, err
 	}
 	return t.ptr, nil
 }
 
-// Close releases the table. It is safe to call more than once.
+// Close invalidates the table and its cursor. Close the cursor to finish
+// releasing native table resources. Repeated calls are safe; collected cells
+// and Go values remain usable.
 func (t *Table) Close() error {
-	t.mu.Lock()
-	ptr := t.ptr
-	if t.closed || ptr == nil {
-		t.mu.Unlock()
+	if t.h == nil {
 		return nil
 	}
-	t.closed = true
-	t.ptr = nil
-	t.mu.Unlock()
+	t.h.conn.mu.Lock()
+	defer t.h.unlock(t)
 	runtime.SetFinalizer(t, nil)
-	C.velr_go_table_close(&t.rt.api, ptr)
-	t.control.release()
+	t.h.closeLocked()
+	t.owner = nil
 	return nil
 }
 
@@ -3243,42 +3438,36 @@ func (t *Table) ColumnCount() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int(C.velr_go_table_column_count(&t.rt.api, ptr)), nil
+	defer t.h.unlock(t)
+	return int(C.velr_go_table_column_count(t.rt.api, ptr)), nil
 }
 
 // ColumnNames returns result column names.
 func (t *Table) ColumnNames() ([]string, error) {
-	t.mu.Lock()
-	if t.columnNames != nil {
-		out := append([]string(nil), t.columnNames...)
-		t.mu.Unlock()
-		return out, nil
-	}
-	t.mu.Unlock()
-
 	ptr, err := t.tablePtr()
 	if err != nil {
 		return nil, err
 	}
-	count := int(C.velr_go_table_column_count(&t.rt.api, ptr))
+	defer t.h.unlock(t)
+	if t.columnNames != nil {
+		return append([]string(nil), t.columnNames...), nil
+	}
+	count := int(C.velr_go_table_column_count(t.rt.api, ptr))
 	names := make([]string, 0, count)
 	for i := 0; i < count; i++ {
 		var data *C.uint8_t
 		var length C.size_t
-		rc := C.velr_go_table_column_name(&t.rt.api, ptr, C.size_t(i), &data, &length)
+		rc := C.velr_go_table_column_name(t.rt.api, ptr, C.size_t(i), &data, &length)
 		if int(rc) != int(C.VELR_GO_OK) {
 			return nil, newError(int(rc), "failed to fetch column name")
 		}
-		view := C.velr_strview{ptr: data, len: length}
-		name, err := strviewToString(view, "column name")
+		name, err := strviewToString(C.velr_strview{ptr: data, len: length}, "column name")
 		if err != nil {
 			return nil, err
 		}
 		names = append(names, name)
 	}
-	t.mu.Lock()
 	t.columnNames = append([]string(nil), names...)
-	t.mu.Unlock()
 	return names, nil
 }
 
@@ -3286,21 +3475,25 @@ func (t *Table) ColumnNames() ([]string, error) {
 // the cursor closes. Fetch errors can occur after this call succeeds; close
 // the cursor on success, error, and early exit.
 func (t *Table) Rows() (*Rows, error) {
-	ptr, err := t.tablePtr()
+	ptr, err := t.tablePtrContext(t.control.context())
 	if err != nil {
 		return nil, err
 	}
-	count := int(C.velr_go_table_column_count(&t.rt.api, ptr))
+	defer t.h.unlock(t)
+	if t.h.children != 0 {
+		return nil, busyError("close the active row cursor before opening another cursor or exporting Arrow")
+	}
+	count := int(C.velr_go_table_column_count(t.rt.api, ptr))
 	var out *C.velr_rows
 	var errPtr *C.char
 	t.control.signal()
-	if err := t.rt.rcToErr(C.velr_go_table_rows_open(&t.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := t.rt.rcToErr(C.velr_go_table_rows_open(t.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return nil, newError(errErr, "velr_table_rows_open returned null rows")
 	}
-	return newRows(t.rt, out, count, t.control.retain()), nil
+	return newRows(t.rt, out, count, t.control.retain(), t.h, t)
 }
 
 // ForEachRow visits every row and closes the row cursor afterwards.
@@ -3337,7 +3530,7 @@ func (t *Table) Collect() ([][]Cell, error) {
 
 // ToObjects collects all rows in memory as maps keyed by column name.
 // Use unique result aliases; Cypher rejects duplicate result column names.
-// Values follow Cell.Value, including float64 JSON numbers. The temporary row
+// Values follow Cell.Value, including exact int64 JSON integers. The temporary row
 // cursor closes on success and failure; the caller still owns the table.
 func (t *Table) ToObjects() ([]map[string]any, error) {
 	names, err := t.ColumnNames()
@@ -3376,15 +3569,19 @@ func (t *Table) ToObjects() ([]map[string]any, error) {
 // failure. The loaded runtime must support Arrow IPC export.
 func (t *Table) ToArrowIPC() ([]byte, error) {
 	defer runtime.KeepAlive(t)
-	ptr, err := t.tablePtr()
+	ptr, err := t.tablePtrContext(t.control.context())
 	if err != nil {
 		return nil, err
+	}
+	defer t.h.unlock(t)
+	if t.h.children != 0 {
+		return nil, busyError("close the active row cursor before opening another cursor or exporting Arrow")
 	}
 	var out *C.uint8_t
 	var length C.size_t
 	var errPtr *C.char
 	t.control.signal()
-	if err := t.rt.rcToErr(C.velr_go_table_ipc_file_malloc(&t.rt.api, ptr, &out, &length, &errPtr), errPtr); err != nil {
+	if err := t.rt.rcToErr(C.velr_go_table_ipc_file_malloc(t.rt.api, ptr, &out, &length, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	return t.rt.copyOwnedBytes(out, length, "Arrow IPC buffer")
@@ -3392,18 +3589,33 @@ func (t *Table) ToArrowIPC() ([]byte, error) {
 
 // Rows is a streaming row cursor.
 type Rows struct {
-	control     *nativeQueryControl
 	rt          *nativeRuntime
-	mu          sync.Mutex
+	h           *nativeHandle
 	ptr         *C.velr_rows
-	closed      bool
+	buffer      *C.velr_cell
+	control     *nativeQueryControl
+	owner       any
 	columnCount int
 }
 
-func newRows(rt *nativeRuntime, ptr *C.velr_rows, columnCount int, control *nativeQueryControl) *Rows {
-	rows := &Rows{control: control, rt: rt, ptr: ptr, columnCount: columnCount}
+func newRows(rt *nativeRuntime, ptr *C.velr_rows, columnCount int, control *nativeQueryControl, parent *nativeHandle, owner any) (*Rows, error) {
+	var buffer *C.velr_cell
+	if columnCount > 0 {
+		buffer = (*C.velr_cell)(C.calloc(C.size_t(columnCount), C.size_t(unsafe.Sizeof(C.velr_cell{}))))
+		if buffer == nil {
+			C.velr_go_rows_close(rt.api, ptr)
+			control.release()
+			return nil, newError(errErr, "could not allocate native row buffer")
+		}
+	}
+	h := newNativeHandle(parent.conn, parent, func() {
+		C.velr_go_rows_close(rt.api, ptr)
+		C.free(unsafe.Pointer(buffer))
+		control.release()
+	})
+	rows := &Rows{control: control, rt: rt, ptr: ptr, buffer: buffer, columnCount: columnCount, h: h, owner: owner}
 	runtime.SetFinalizer(rows, (*Rows).finalize)
-	return rows
+	return rows, nil
 }
 
 func (r *Rows) finalize() {
@@ -3411,10 +3623,8 @@ func (r *Rows) finalize() {
 }
 
 func (r *Rows) rowsPtr() (*C.velr_rows, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || r.ptr == nil {
-		return nil, newError(errState, "Velr rows is closed")
+	if err := r.h.acquireContext(r.control.context(), "row cursor"); err != nil {
+		return nil, err
 	}
 	return r.ptr, nil
 }
@@ -3427,16 +3637,11 @@ func (r *Rows) Next() ([]Cell, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer r.h.unlock(r)
 	var written C.size_t
 	var errPtr *C.char
-	var buf []C.velr_cell
-	var bufPtr *C.velr_cell
-	if r.columnCount > 0 {
-		buf = make([]C.velr_cell, r.columnCount)
-		bufPtr = &buf[0]
-	}
 	r.control.signal()
-	rc := C.velr_go_rows_next(&r.rt.api, ptr, bufPtr, C.size_t(r.columnCount), &written, &errPtr)
+	rc := C.velr_go_rows_next(r.rt.api, ptr, r.buffer, C.size_t(r.columnCount), &written, &errPtr)
 	if rc == 0 {
 		return nil, nil
 	}
@@ -3447,6 +3652,7 @@ func (r *Rows) Next() ([]Cell, error) {
 		return nil, newError(errErr, "Velr row wrote more cells than the result column count")
 	}
 	row := make([]Cell, 0, int(written))
+	buf := unsafe.Slice(r.buffer, int(written))
 	for i := 0; i < int(written); i++ {
 		cell, err := cellFromRaw(buf[i])
 		if err != nil {
@@ -3476,32 +3682,47 @@ func (r *Rows) NextInto(dest ...any) (bool, error) {
 
 // Close releases the row cursor. It is safe to call more than once.
 func (r *Rows) Close() error {
-	r.mu.Lock()
-	ptr := r.ptr
-	if r.closed || ptr == nil {
-		r.mu.Unlock()
+	if r.h == nil {
 		return nil
 	}
-	r.closed = true
-	r.ptr = nil
-	r.mu.Unlock()
+	r.h.conn.mu.Lock()
+	defer r.h.unlock(r)
 	runtime.SetFinalizer(r, nil)
-	C.velr_go_rows_close(&r.rt.api, ptr)
-	r.control.release()
+	r.h.closeLocked()
+	r.owner = nil
 	return nil
 }
 
 // Tx is an explicit Velr transaction.
 type Tx struct {
-	rt              *nativeRuntime
-	mu              sync.Mutex
-	ptr             *C.velr_tx
-	closed          bool
-	namedSavepoints []*Savepoint
+	rt         *nativeRuntime
+	h          *nativeHandle
+	ptr        *C.velr_tx
+	owner      any
+	savepoints *savepointStates
 }
 
-func newTx(rt *nativeRuntime, ptr *C.velr_tx) *Tx {
-	tx := &Tx{rt: rt, ptr: ptr}
+type savepointState struct {
+	name string
+	ptr  *C.velr_sp
+	h    *nativeHandle
+}
+
+type savepointStates struct{ records []savepointState }
+
+func newTx(rt *nativeRuntime, ptr *C.velr_tx, parent *nativeHandle, owner any) *Tx {
+	conn := parent.conn
+	named := &savepointStates{}
+	h := newNativeHandle(conn, parent, func() {
+		for i := len(named.records) - 1; i >= 0; i-- {
+			named.records[i].h.closeLocked()
+		}
+		named.records = nil
+		C.velr_go_tx_close(rt.api, ptr)
+	})
+	conn.txs++
+	h.onRelease = func() { conn.txs-- }
+	tx := &Tx{rt: rt, ptr: ptr, h: h, owner: owner, savepoints: named}
 	runtime.SetFinalizer(tx, (*Tx).finalize)
 	return tx
 }
@@ -3511,10 +3732,16 @@ func (tx *Tx) finalize() {
 }
 
 func (tx *Tx) txPtr() (*C.velr_tx, error) {
-	tx.mu.Lock()
-	defer tx.mu.Unlock()
-	if tx.closed || tx.ptr == nil {
-		return nil, newError(errState, "Velr transaction is closed")
+	return tx.txPtrContext(context.Background())
+}
+
+func (tx *Tx) txPtrContext(ctx context.Context) (*C.velr_tx, error) {
+	if err := tx.h.acquireContext(ctx, "transaction"); err != nil {
+		return nil, err
+	}
+	if tx.h.streams != 0 {
+		tx.h.unlock(tx)
+		return nil, busyError("close the active transaction stream before using the transaction")
 	}
 	return tx.ptr, nil
 }
@@ -3534,10 +3761,11 @@ func (tx *Tx) Exec(cypher string, options ...QueryOptions) (*TxStream, error) {
 // context.Canceled or context.DeadlineExceeded.
 // If cancellation ends the transaction, start a new one before running more queries.
 func (tx *Tx) ExecContext(ctx context.Context, cypher string, options ...QueryOptions) (*TxStream, error) {
-	ptr, err := tx.txPtr()
+	ptr, err := tx.txPtrContext(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer tx.h.unlock(tx)
 	control, err := tx.rt.newQueryControl(ctx)
 	if err != nil {
 		return nil, err
@@ -3567,11 +3795,11 @@ func (tx *Tx) ExecContext(ctx context.Context, cypher string, options ...QueryOp
 	var errPtr *C.char
 	if control != nil {
 		control.signal()
-		err = tx.rt.rcToErr(C.velr_go_tx_exec_start_with_control(&tx.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_exec_start_with_control(tx.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &out, &errPtr), errPtr)
 	} else if hasOpts {
-		err = tx.rt.rcToErr(C.velr_go_tx_exec_start_with_options(&tx.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_exec_start_with_options(tx.rt.api, ptr, ccypher, &rawOpts.raw, &out, &errPtr), errPtr)
 	} else {
-		err = tx.rt.rcToErr(C.velr_go_tx_exec_start(&tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_exec_start(tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	}
 	if err != nil {
 		return nil, err
@@ -3579,7 +3807,7 @@ func (tx *Tx) ExecContext(ctx context.Context, cypher string, options ...QueryOp
 	if out == nil {
 		return nil, newError(errErr, "velr_tx_exec_start returned null stream")
 	}
-	return newTxStream(tx.rt, out, control.retain()), nil
+	return newTxStream(tx.rt, out, control.retain(), tx.h, tx), nil
 }
 
 // ExecOne executes Cypher inside the transaction and requires exactly one
@@ -3603,7 +3831,7 @@ func (tx *Tx) ExecOneContext(ctx context.Context, cypher string, options ...Quer
 		return nil, err
 	}
 	if first == nil {
-		return nil, newError(errErr, "query produced no result tables")
+		return nil, resultTableError("NoResultTables")
 	}
 	second, err := stream.NextTable()
 	if err != nil {
@@ -3613,8 +3841,15 @@ func (tx *Tx) ExecOneContext(ctx context.Context, cypher string, options ...Quer
 	if second != nil {
 		_ = first.Close()
 		_ = second.Close()
-		return nil, newError(errErr, "query produced multiple tables; use Exec")
+		return nil, resultTableError("MultipleResultTables")
 	}
+	if err := tx.h.acquireContext(ctx, "transaction"); err != nil {
+		first.Close()
+		return nil, err
+	}
+	first.h.reparentLocked(tx.h)
+	first.owner = tx
+	tx.h.unlock(tx)
 	return first, nil
 }
 
@@ -3627,10 +3862,11 @@ func (tx *Tx) Run(cypher string, options ...QueryOptions) error {
 // An interrupted query reports context.Canceled or context.DeadlineExceeded via errors.Is.
 // If cancellation ends the transaction, start a new one before running more queries.
 func (tx *Tx) RunContext(ctx context.Context, cypher string, options ...QueryOptions) error {
-	ptr, err := tx.txPtr()
+	ptr, err := tx.txPtrContext(ctx)
 	if err != nil {
 		return err
 	}
+	defer tx.h.unlock(tx)
 	control, err := tx.rt.newQueryControl(ctx)
 	if err != nil {
 		return err
@@ -3660,11 +3896,11 @@ func (tx *Tx) RunContext(ctx context.Context, cypher string, options ...QueryOpt
 	var errPtr *C.char
 	if control != nil {
 		control.signal()
-		err = tx.rt.rcToErr(C.velr_go_tx_run_with_control(&tx.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_run_with_control(tx.rt.api, ptr, ccypher, &rawOpts.raw, control.ptr, &errPtr), errPtr)
 	} else if hasOpts {
-		err = tx.rt.rcToErr(C.velr_go_tx_run_with_options(&tx.rt.api, ptr, ccypher, &rawOpts.raw, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_run_with_options(tx.rt.api, ptr, ccypher, &rawOpts.raw, &errPtr), errPtr)
 	} else {
-		err = tx.rt.rcToErr(C.velr_go_tx_run(&tx.rt.api, ptr, ccypher, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_run(tx.rt.api, ptr, ccypher, &errPtr), errPtr)
 	}
 	return err
 }
@@ -3713,8 +3949,9 @@ func (tx *Tx) BindArrowIPC(logical string, ipc []byte) error {
 	if err != nil {
 		return err
 	}
+	defer tx.h.unlock(tx)
 	if len(ipc) == 0 {
-		return fmt.Errorf("Arrow IPC bytes cannot be empty")
+		return argumentErrorf("Arrow IPC bytes cannot be empty")
 	}
 	clogical, free, err := cString(logical, "logical table name")
 	if err != nil {
@@ -3722,7 +3959,7 @@ func (tx *Tx) BindArrowIPC(logical string, ipc []byte) error {
 	}
 	defer free()
 	var errPtr *C.char
-	return tx.rt.rcToErr(C.velr_go_tx_bind_arrow_ipc(&tx.rt.api, ptr, clogical, (*C.uint8_t)(unsafe.Pointer(&ipc[0])), C.size_t(len(ipc)), &errPtr), errPtr)
+	return tx.rt.rcToErr(C.velr_go_tx_bind_arrow_ipc(tx.rt.api, ptr, clogical, (*C.uint8_t)(unsafe.Pointer(&ipc[0])), C.size_t(len(ipc)), &errPtr), errPtr)
 }
 
 // BindArrow binds C Data Interface columns inside the transaction. Ownership
@@ -3734,6 +3971,7 @@ func (tx *Tx) BindArrow(logical string, columns []ArrowColumn) error {
 	if err != nil {
 		return err
 	}
+	defer tx.h.unlock(tx)
 	return tx.rt.bindArrow(nil, ptr, logical, columns)
 }
 
@@ -3745,6 +3983,7 @@ func (tx *Tx) BindArrowChunks(logical string, columns []ArrowColumnChunks) error
 	if err != nil {
 		return err
 	}
+	defer tx.h.unlock(tx)
 	return tx.rt.bindArrowChunks(nil, ptr, logical, columns)
 }
 
@@ -3754,15 +3993,19 @@ func (tx *Tx) Explain(cypher string) (*ExplainTrace, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer tx.h.unlock(tx)
 	return tx.explain(ptr, cypher, false)
 }
 
-// ExplainAnalyze executes the query in the transaction and returns an analyzed explain trace.
+// ExplainAnalyze traces execution inside the transaction, then rolls back
+// changes made during tracing. The trace contains plan information without
+// actual execution timings or row counts. Close the returned trace when done.
 func (tx *Tx) ExplainAnalyze(cypher string) (*ExplainTrace, error) {
 	ptr, err := tx.txPtr()
 	if err != nil {
 		return nil, err
 	}
+	defer tx.h.unlock(tx)
 	return tx.explain(ptr, cypher, true)
 }
 
@@ -3775,9 +4018,9 @@ func (tx *Tx) explain(ptr *C.velr_tx, cypher string, analyze bool) (*ExplainTrac
 	var out *C.velr_explain_trace
 	var errPtr *C.char
 	if analyze {
-		err = tx.rt.rcToErr(C.velr_go_tx_explain_analyze(&tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_explain_analyze(tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	} else {
-		err = tx.rt.rcToErr(C.velr_go_tx_explain(&tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
+		err = tx.rt.rcToErr(C.velr_go_tx_explain(tx.rt.api, ptr, ccypher, &out, &errPtr), errPtr)
 	}
 	if err != nil {
 		return nil, err
@@ -3788,34 +4031,45 @@ func (tx *Tx) explain(ptr *C.velr_tx, cypher string, analyze bool) (*ExplainTrac
 	return newExplainTrace(tx.rt, out), nil
 }
 
-// Savepoint creates an anonymous scoped savepoint. Release preserves changes
-// after it; Rollback discards them and releases it. Closing an active handle
-// also rolls back and releases it. Use before the transaction ends.
+// Savepoint creates an anonymous scoped savepoint. Release preserves changes;
+// Rollback and Close discard changes after it and release the scope. Complete
+// scopes newest first and close result handles before completing a scope.
+// Conflicts return ErrConnBusy. Savepoints require explicit completion;
+// garbage collection does not roll them back. Tx.Close cleans up any remaining
+// scopes. Commit and Rollback return ErrConnBusy while anonymous scopes remain.
 func (tx *Tx) Savepoint() (*Savepoint, error) {
 	ptr, err := tx.txPtr()
 	if err != nil {
 		return nil, err
 	}
+	defer tx.h.unlock(tx)
 	var out *C.velr_sp
 	var errPtr *C.char
-	if err := tx.rt.rcToErr(C.velr_go_tx_savepoint(&tx.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
+	if err := tx.rt.rcToErr(C.velr_go_tx_savepoint(tx.rt.api, ptr, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return nil, newError(errErr, "velr_tx_savepoint returned null savepoint")
 	}
-	return newSavepoint(tx.rt, out, "", nil), nil
+	return newSavepoint(tx.rt, out, "", tx), nil
 }
 
-// SavepointNamed creates a named savepoint. Release it newest first;
-// RollbackTo retains the named target and discards newer named savepoints.
-// Closing its active handle rolls back and releases the savepoint, including
-// changes made since it was created. Commit releases surviving named savepoints.
+// SavepointNamed creates a transaction-owned named savepoint. Complete scopes
+// newest first after closing result handles; conflicts return ErrConnBusy.
+// RollbackTo retains its named target and discards newer named scopes. Close
+// rolls back and releases its scope. Garbage collection does not complete a
+// savepoint. Commit and Rollback release surviving named scopes; Tx.Close rolls
+// them back. Close the transaction when finished.
 func (tx *Tx) SavepointNamed(name string) (*Savepoint, error) {
-	ptr, err := tx.txPtr()
+	_, err := tx.txPtr()
 	if err != nil {
 		return nil, err
 	}
+	defer tx.h.unlock(tx)
+	return tx.savepointNamedLocked(name)
+}
+
+func (tx *Tx) savepointNamedLocked(name string) (*Savepoint, error) {
 	cname, free, err := cString(name, "savepoint name")
 	if err != nil {
 		return nil, err
@@ -3823,16 +4077,13 @@ func (tx *Tx) SavepointNamed(name string) (*Savepoint, error) {
 	defer free()
 	var out *C.velr_sp
 	var errPtr *C.char
-	if err := tx.rt.rcToErr(C.velr_go_tx_savepoint_named(&tx.rt.api, ptr, cname, &out, &errPtr), errPtr); err != nil {
+	if err := tx.rt.rcToErr(C.velr_go_tx_savepoint_named(tx.rt.api, tx.ptr, cname, &out, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return nil, newError(errErr, "velr_tx_savepoint_named returned null savepoint")
 	}
 	sp := newSavepoint(tx.rt, out, name, tx)
-	tx.mu.Lock()
-	tx.namedSavepoints = append(tx.namedSavepoints, sp)
-	tx.mu.Unlock()
 	return sp, nil
 }
 
@@ -3842,140 +4093,152 @@ func (tx *Tx) RollbackTo(name string) error {
 	if err != nil {
 		return err
 	}
+	defer tx.h.unlock(tx)
+	if tx.h.children != 0 {
+		return busyError("close transaction results and anonymous savepoints before RollbackTo")
+	}
+	for _, record := range tx.savepoints.records {
+		if record.name == "" {
+			return busyError("close anonymous savepoints before RollbackTo")
+		}
+	}
 	cname, free, err := cString(name, "savepoint name")
 	if err != nil {
 		return err
 	}
 	defer free()
 	var errPtr *C.char
-	if err := tx.rt.rcToErr(C.velr_go_tx_rollback_to(&tx.rt.api, ptr, cname, &errPtr), errPtr); err != nil {
+	if err := tx.rt.rcToErr(C.velr_go_tx_rollback_to(tx.rt.api, ptr, cname, &errPtr), errPtr); err != nil {
 		return err
 	}
-	tx.forgetNamedSavepointsFrom(name)
-	_, err = tx.SavepointNamed(name)
+	// The native operation removed these SQL savepoints. Release each stale
+	// wrapper before recreating the target: release marks it consumed even
+	// when SQLite reports that its old name no longer exists.
+	records := tx.savepoints.records
+	for i := len(records) - 1; i >= 0; i-- {
+		record := records[i]
+		var ignored *C.char
+		_ = tx.rt.rcToErr(C.velr_go_sp_release(tx.rt.api, record.ptr, &ignored), ignored)
+		record.h.drop = nil
+		record.h.closeLocked()
+		if record.name == name {
+			tx.savepoints.records = records[:i]
+			break
+		}
+	}
+	_, err = tx.savepointNamedLocked(name)
 	return err
 }
 
 // ReleaseSavepoint releases the most recently created active named savepoint.
 func (tx *Tx) ReleaseSavepoint(name string) error {
-	tx.mu.Lock()
-	if len(tx.namedSavepoints) == 0 {
-		tx.mu.Unlock()
+	_, err := tx.txPtr()
+	if err != nil {
+		return err
+	}
+	defer tx.h.unlock(tx)
+	if tx.h.children != 0 {
+		return busyError("close transaction results before releasing a savepoint")
+	}
+	records := tx.savepoints.records
+	if len(records) == 0 {
 		return newError(errState, "no active named savepoints")
 	}
-	idx := len(tx.namedSavepoints) - 1
-	sp := tx.namedSavepoints[idx]
-	if sp.name != name {
-		tx.mu.Unlock()
-		return newError(errState, fmt.Sprintf("ReleaseSavepoint(%q) requires it to be the most recent active named savepoint", name))
+	record := records[len(records)-1]
+	if record.name != name || name == "" {
+		return busyError("ReleaseSavepoint requires the most recent active named savepoint")
 	}
-	tx.namedSavepoints = tx.namedSavepoints[:idx]
-	tx.mu.Unlock()
-	return sp.Release()
+	return tx.releaseNamedLocked(len(records) - 1)
 }
 
-func (tx *Tx) consume() (*C.velr_tx, error) {
-	tx.mu.Lock()
-	ptr := tx.ptr
-	if tx.closed || ptr == nil {
-		tx.mu.Unlock()
-		return nil, newError(errState, "Velr transaction is closed")
-	}
-	tx.closed = true
-	tx.ptr = nil
-	tx.namedSavepoints = nil
-	tx.mu.Unlock()
-	runtime.SetFinalizer(tx, nil)
-	return ptr, nil
+func (tx *Tx) releaseNamedLocked(index int) error {
+	record := tx.savepoints.records[index]
+	tx.savepoints.records = append(tx.savepoints.records[:index], tx.savepoints.records[index+1:]...)
+	var errPtr *C.char
+	err := tx.rt.rcToErr(C.velr_go_sp_release(tx.rt.api, record.ptr, &errPtr), errPtr)
+	record.h.drop = nil
+	record.h.closeLocked()
+	return err
 }
 
-func (tx *Tx) releaseNamedSavepointsForCommit() error {
-	for {
-		tx.mu.Lock()
-		if len(tx.namedSavepoints) == 0 {
-			tx.mu.Unlock()
-			return nil
+func (tx *Tx) finish(commit bool) error {
+	if err := tx.h.acquire("transaction"); err != nil {
+		return err
+	}
+	defer tx.h.unlock(tx)
+	if tx.h.children != 0 {
+		return busyError("close transaction results and anonymous savepoints before committing or rolling back")
+	}
+	for _, record := range tx.savepoints.records {
+		if record.name == "" {
+			return busyError("close anonymous savepoints before committing or rolling back")
 		}
-		sp := tx.namedSavepoints[len(tx.namedSavepoints)-1]
-		tx.mu.Unlock()
-
-		if err := sp.Release(); err != nil {
+	}
+	for len(tx.savepoints.records) != 0 {
+		if err := tx.releaseNamedLocked(len(tx.savepoints.records) - 1); err != nil {
 			return err
 		}
 	}
+	var errPtr *C.char
+	var rc C.velr_code
+	if commit {
+		rc = C.velr_go_tx_commit(tx.rt.api, tx.ptr, &errPtr)
+	} else {
+		rc = C.velr_go_tx_rollback(tx.rt.api, tx.ptr, &errPtr)
+	}
+	tx.h.drop = nil // Native commit/rollback consumes the transaction on error too.
+	tx.h.cause = ErrTxDone
+	tx.h.closeLocked()
+	tx.owner = nil
+	runtime.SetFinalizer(tx, nil)
+	return tx.rt.rcToErr(rc, errPtr)
 }
 
-// Commit commits the transaction. Active named savepoints are released first,
-// and then the transaction is consumed.
+// Commit commits and consumes the transaction, including on a native commit
+// error. Close result handles and anonymous savepoints first; otherwise Commit
+// returns ErrConnBusy without consuming the transaction. Named savepoints are
+// released automatically. Later operations return ErrTxDone.
 func (tx *Tx) Commit() error {
-	if err := tx.releaseNamedSavepointsForCommit(); err != nil {
-		return err
-	}
-	ptr, err := tx.consume()
-	if err != nil {
-		return err
-	}
-	var errPtr *C.char
-	return tx.rt.rcToErr(C.velr_go_tx_commit(&tx.rt.api, ptr, &errPtr), errPtr)
+	return tx.finish(true)
 }
 
-// Rollback rolls back the transaction. The transaction is consumed.
+// Rollback rolls back and consumes the transaction, including on a native
+// rollback error. Close result handles and anonymous savepoints first;
+// otherwise Rollback returns ErrConnBusy without consuming the transaction.
+// Named savepoints are released automatically. Later operations return ErrTxDone.
 func (tx *Tx) Rollback() error {
-	ptr, err := tx.consume()
-	if err != nil {
-		return err
-	}
-	var errPtr *C.char
-	return tx.rt.rcToErr(C.velr_go_tx_rollback(&tx.rt.api, ptr, &errPtr), errPtr)
+	return tx.finish(false)
 }
 
-// Close rolls back an uncommitted transaction. It is safe to call more than once.
+// Close invalidates the transaction and its result handles and savepoints.
+// Close dependent result handles to finish native rollback and cleanup.
+// Remaining savepoints are cleaned up in nesting order. Repeated calls are safe.
 func (tx *Tx) Close() error {
-	tx.mu.Lock()
-	ptr := tx.ptr
-	if tx.closed || ptr == nil {
-		tx.mu.Unlock()
+	if tx.h == nil {
 		return nil
 	}
-	tx.closed = true
-	tx.ptr = nil
-	tx.namedSavepoints = nil
-	tx.mu.Unlock()
+	tx.h.conn.mu.Lock()
+	defer tx.h.unlock(tx)
 	runtime.SetFinalizer(tx, nil)
-	C.velr_go_tx_close(&tx.rt.api, ptr)
+	tx.h.closeLocked()
+	tx.owner = nil
 	return nil
-}
-
-func (tx *Tx) forgetNamedSavepointsFrom(name string) {
-	tx.mu.Lock()
-	defer tx.mu.Unlock()
-	target := -1
-	for i := len(tx.namedSavepoints) - 1; i >= 0; i-- {
-		if tx.namedSavepoints[i].name == name {
-			target = i
-			break
-		}
-	}
-	if target < 0 {
-		return
-	}
-	for _, sp := range tx.namedSavepoints[target:] {
-		sp.markConsumedNoClose()
-	}
-	tx.namedSavepoints = tx.namedSavepoints[:target]
 }
 
 // TxStream is a streaming query result inside a transaction.
 type TxStream struct {
-	control *nativeQueryControl
 	rt      *nativeRuntime
-	mu      sync.Mutex
+	h       *nativeHandle
 	ptr     *C.velr_stream_tx
-	closed  bool
+	control *nativeQueryControl
+	owner   any
 }
 
-func newTxStream(rt *nativeRuntime, ptr *C.velr_stream_tx, control *nativeQueryControl) *TxStream {
-	stream := &TxStream{control: control, rt: rt, ptr: ptr}
+func newTxStream(rt *nativeRuntime, ptr *C.velr_stream_tx, control *nativeQueryControl, parent *nativeHandle, owner any) *TxStream {
+	h := newNativeHandle(parent.conn, parent, func() { C.velr_go_exec_tx_close(rt.api, ptr); control.release() })
+	parent.streams++
+	h.onRelease = func() { parent.streams-- }
+	stream := &TxStream{control: control, rt: rt, ptr: ptr, h: h, owner: owner}
 	runtime.SetFinalizer(stream, (*TxStream).finalize)
 	return stream
 }
@@ -3985,10 +4248,8 @@ func (s *TxStream) finalize() {
 }
 
 func (s *TxStream) streamPtr() (*C.velr_stream_tx, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.ptr == nil {
-		return nil, newError(errState, "Velr transaction stream is closed")
+	if err := s.h.acquireContext(s.control.context(), "stream"); err != nil {
+		return nil, err
 	}
 	return s.ptr, nil
 }
@@ -4000,11 +4261,12 @@ func (s *TxStream) NextTable() (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer s.h.unlock(s)
 	var out *C.velr_table
 	var has C.int
 	var errPtr *C.char
 	s.control.signal()
-	if err := s.rt.rcToErr(C.velr_go_stream_tx_next_table(&s.rt.api, ptr, &out, &has, &errPtr), errPtr); err != nil {
+	if err := s.rt.rcToErr(C.velr_go_stream_tx_next_table(s.rt.api, ptr, &out, &has, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if has == 0 {
@@ -4013,134 +4275,137 @@ func (s *TxStream) NextTable() (*Table, error) {
 	if out == nil {
 		return nil, newError(errErr, "transaction stream returned null table")
 	}
-	return newTable(s.rt, out, s.control.retain()), nil
+	return newTable(s.rt, out, s.control.retain(), s.h, s), nil
 }
 
-// Close releases the transaction stream. It is safe to call more than once.
+// Close invalidates the transaction stream and its tables and cursors. Close
+// those handles to finish native stream cleanup. Repeated calls are safe.
 func (s *TxStream) Close() error {
-	s.mu.Lock()
-	ptr := s.ptr
-	if s.closed || ptr == nil {
-		s.mu.Unlock()
+	if s.h == nil {
 		return nil
 	}
-	s.closed = true
-	s.ptr = nil
-	s.mu.Unlock()
+	s.h.conn.mu.Lock()
+	defer s.h.unlock(s)
 	runtime.SetFinalizer(s, nil)
-	C.velr_go_exec_tx_close(&s.rt.api, ptr)
-	s.control.release()
+	s.h.closeLocked()
+	s.owner = nil
 	return nil
 }
 
-// Savepoint is a transaction savepoint handle.
+// Savepoint is a transaction-owned savepoint handle. Complete scopes explicitly
+// in reverse creation order after closing transaction results. Garbage
+// collection does not complete savepoints; Tx.Close cleans up remaining scopes.
 type Savepoint struct {
-	rt     *nativeRuntime
-	mu     sync.Mutex
-	ptr    *C.velr_sp
-	closed bool
-	name   string
-	tx     *Tx
+	rt   *nativeRuntime
+	h    *nativeHandle
+	ptr  *C.velr_sp
+	name string
+	tx   *Tx
 }
 
 func newSavepoint(rt *nativeRuntime, ptr *C.velr_sp, name string, tx *Tx) *Savepoint {
-	sp := &Savepoint{rt: rt, ptr: ptr, name: name, tx: tx}
-	runtime.SetFinalizer(sp, (*Savepoint).finalize)
+	h := newNativeHandle(tx.h.conn, tx.h, func() { C.velr_go_sp_close(rt.api, ptr) })
+	// The transaction owns native savepoint states in SQL nesting order.
+	// A wrapper never finalizes an active SQL savepoint out of order.
+	h.counted = false
+	tx.h.children--
+	sp := &Savepoint{rt: rt, ptr: ptr, name: name, tx: tx, h: h}
+	tx.savepoints.records = append(tx.savepoints.records, savepointState{name: name, ptr: ptr, h: h})
 	return sp
 }
 
-func (sp *Savepoint) finalize() {
-	_ = sp.Close()
-}
-
-func (sp *Savepoint) consume() (*C.velr_sp, error) {
-	sp.mu.Lock()
-	ptr := sp.ptr
-	if sp.closed || ptr == nil {
-		sp.mu.Unlock()
-		return nil, newError(errState, "Velr savepoint is closed")
-	}
-	sp.closed = true
-	sp.ptr = nil
-	sp.mu.Unlock()
-	runtime.SetFinalizer(sp, nil)
-	return ptr, nil
-}
-
-func (sp *Savepoint) markConsumedNoClose() {
-	sp.mu.Lock()
-	sp.closed = true
-	sp.ptr = nil
-	sp.mu.Unlock()
-	runtime.SetFinalizer(sp, nil)
-}
-
-func (sp *Savepoint) forgetNamed() {
-	if sp.tx == nil || sp.name == "" {
-		return
-	}
-	sp.tx.mu.Lock()
-	defer sp.tx.mu.Unlock()
-	for i := len(sp.tx.namedSavepoints) - 1; i >= 0; i-- {
-		if sp.tx.namedSavepoints[i] == sp {
-			sp.tx.namedSavepoints = append(sp.tx.namedSavepoints[:i], sp.tx.namedSavepoints[i+1:]...)
+func (sp *Savepoint) forgetLocked() {
+	records := sp.tx.savepoints.records
+	for i, record := range records {
+		if record.h == sp.h {
+			sp.tx.savepoints.records = append(records[:i], records[i+1:]...)
 			return
 		}
 	}
 }
 
-// Release releases the savepoint. The savepoint is consumed.
-func (sp *Savepoint) Release() error {
-	ptr, err := sp.consume()
-	if err != nil {
+func (sp *Savepoint) finish(rollback bool) error {
+	if err := sp.h.acquire("savepoint"); err != nil {
 		return err
 	}
-	sp.forgetNamed()
+	defer sp.h.unlock(sp)
+	if sp.tx.h.children != 0 {
+		return busyError("close transaction results before releasing a savepoint")
+	}
+	records := sp.tx.savepoints.records
+	if len(records) == 0 || records[len(records)-1].h != sp.h {
+		return busyError("release savepoints newest first")
+	}
 	var errPtr *C.char
-	return sp.rt.rcToErr(C.velr_go_sp_release(&sp.rt.api, ptr, &errPtr), errPtr)
+	var rc C.velr_code
+	if rollback {
+		rc = C.velr_go_sp_rollback(sp.rt.api, sp.ptr, &errPtr)
+	} else {
+		rc = C.velr_go_sp_release(sp.rt.api, sp.ptr, &errPtr)
+	}
+	sp.forgetLocked()
+	sp.h.drop = nil
+	sp.h.closeLocked()
+	sp.tx = nil
+	return sp.rt.rcToErr(rc, errPtr)
+}
+
+// Release releases the savepoint. The savepoint is consumed.
+func (sp *Savepoint) Release() error {
+	return sp.finish(false)
 }
 
 // Rollback rolls back to the savepoint and releases it. The savepoint is consumed.
 func (sp *Savepoint) Rollback() error {
-	ptr, err := sp.consume()
-	if err != nil {
-		return err
-	}
-	sp.forgetNamed()
-	var errPtr *C.char
-	return sp.rt.rcToErr(C.velr_go_sp_rollback(&sp.rt.api, ptr, &errPtr), errPtr)
+	return sp.finish(true)
 }
 
-// Close closes the savepoint handle; repeated calls are harmless.
-// An active savepoint rolls back changes after it and releases itself,
-// including a savepoint created with SavepointNamed. Call Release instead
-// when you want to preserve those changes.
+// Close rolls back and releases the savepoint. Close result handles and newer
+// savepoints first; conflicts return ErrConnBusy. After Tx.Close, cleanup is
+// owned by the transaction and Close is harmless. Repeated calls are safe.
+// Call Release to preserve changes.
 func (sp *Savepoint) Close() error {
-	sp.mu.Lock()
-	ptr := sp.ptr
-	if sp.closed || ptr == nil {
-		sp.mu.Unlock()
+	if sp.h == nil {
 		return nil
 	}
-	sp.closed = true
-	sp.ptr = nil
-	sp.mu.Unlock()
-	runtime.SetFinalizer(sp, nil)
-	sp.forgetNamed()
-	C.velr_go_sp_close(&sp.rt.api, ptr)
+	sp.h.conn.mu.Lock()
+	defer sp.h.unlock(sp)
+	if sp.h.closed {
+		sp.tx = nil
+		return nil
+	}
+	for parent := sp.h.parent; parent != nil; parent = parent.parent {
+		if parent.closed {
+			// Its transaction owns cleanup. A live result can still borrow the
+			// transaction, so the savepoint cannot be destroyed yet.
+			sp.h.closed = true
+			sp.tx = nil
+			return nil
+		}
+	}
+	if sp.tx.h.children != 0 {
+		return busyError("close transaction results before closing a savepoint")
+	}
+	records := sp.tx.savepoints.records
+	if len(records) == 0 || records[len(records)-1].h != sp.h {
+		return busyError("close savepoints newest first")
+	}
+	sp.forgetLocked()
+	sp.h.closeLocked()
+	sp.tx = nil
 	return nil
 }
 
 // ExplainTrace is an EXPLAIN or EXPLAIN ANALYZE result.
 type ExplainTrace struct {
-	rt     *nativeRuntime
-	mu     sync.Mutex
-	ptr    *C.velr_explain_trace
-	closed bool
+	rt  *nativeRuntime
+	h   *nativeHandle
+	ptr *C.velr_explain_trace
 }
 
 func newExplainTrace(rt *nativeRuntime, ptr *C.velr_explain_trace) *ExplainTrace {
-	trace := &ExplainTrace{rt: rt, ptr: ptr}
+	h := newNativeHandle(&nativeConnection{}, nil, func() { C.velr_go_explain_trace_close(rt.api, ptr) })
+	trace := &ExplainTrace{rt: rt, ptr: ptr, h: h}
 	runtime.SetFinalizer(trace, (*ExplainTrace).finalize)
 	return trace
 }
@@ -4150,27 +4415,21 @@ func (x *ExplainTrace) finalize() {
 }
 
 func (x *ExplainTrace) tracePtr() (*C.velr_explain_trace, error) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.closed || x.ptr == nil {
-		return nil, newError(errState, "Velr explain trace is closed")
+	if err := x.h.acquire("explain trace"); err != nil {
+		return nil, err
 	}
 	return x.ptr, nil
 }
 
 // Close releases the trace. It is safe to call more than once.
 func (x *ExplainTrace) Close() error {
-	x.mu.Lock()
-	ptr := x.ptr
-	if x.closed || ptr == nil {
-		x.mu.Unlock()
+	if x.h == nil {
 		return nil
 	}
-	x.closed = true
-	x.ptr = nil
-	x.mu.Unlock()
+	x.h.conn.mu.Lock()
+	defer x.h.unlock(x)
 	runtime.SetFinalizer(x, nil)
-	C.velr_go_explain_trace_close(&x.rt.api, ptr)
+	x.h.closeLocked()
 	return nil
 }
 
@@ -4180,7 +4439,8 @@ func (x *ExplainTrace) PlanCount() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int(C.velr_go_explain_trace_plan_count(&x.rt.api, ptr)), nil
+	defer x.h.unlock(x)
+	return int(C.velr_go_explain_trace_plan_count(x.rt.api, ptr)), nil
 }
 
 // ExplainPlanMeta describes one explain plan.
@@ -4273,11 +4533,12 @@ func (x *ExplainTrace) PlanMeta(planIdx int) (ExplainPlanMeta, error) {
 	if err != nil {
 		return ExplainPlanMeta{}, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 {
-		return ExplainPlanMeta{}, fmt.Errorf("plan index cannot be negative")
+		return ExplainPlanMeta{}, argumentErrorf("plan index cannot be negative")
 	}
 	var raw C.velr_explain_plan_meta
-	rc := C.velr_go_explain_trace_plan_meta(&x.rt.api, ptr, C.size_t(planIdx), &raw)
+	rc := C.velr_go_explain_trace_plan_meta(x.rt.api, ptr, C.size_t(planIdx), &raw)
 	if int(rc) != int(C.VELR_GO_OK) {
 		return ExplainPlanMeta{}, newError(int(rc), "failed to fetch explain plan metadata")
 	}
@@ -4298,10 +4559,11 @@ func (x *ExplainTrace) StepCount(planIdx int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 {
-		return 0, fmt.Errorf("plan index cannot be negative")
+		return 0, argumentErrorf("plan index cannot be negative")
 	}
-	return int(C.velr_go_explain_trace_step_count(&x.rt.api, ptr, C.size_t(planIdx))), nil
+	return int(C.velr_go_explain_trace_step_count(x.rt.api, ptr, C.size_t(planIdx))), nil
 }
 
 // StepMeta returns metadata for one explain step.
@@ -4310,11 +4572,12 @@ func (x *ExplainTrace) StepMeta(planIdx, stepIdx int) (ExplainStepMeta, error) {
 	if err != nil {
 		return ExplainStepMeta{}, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 || stepIdx < 0 {
-		return ExplainStepMeta{}, fmt.Errorf("explain indices cannot be negative")
+		return ExplainStepMeta{}, argumentErrorf("explain indices cannot be negative")
 	}
 	var raw C.velr_explain_step_meta
-	rc := C.velr_go_explain_trace_step_meta(&x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), &raw)
+	rc := C.velr_go_explain_trace_step_meta(x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), &raw)
 	if int(rc) != int(C.VELR_GO_OK) {
 		return ExplainStepMeta{}, newError(int(rc), "failed to fetch explain step metadata")
 	}
@@ -4364,10 +4627,11 @@ func (x *ExplainTrace) StatementCount(planIdx, stepIdx int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 || stepIdx < 0 {
-		return 0, fmt.Errorf("explain indices cannot be negative")
+		return 0, argumentErrorf("explain indices cannot be negative")
 	}
-	return int(C.velr_go_explain_trace_statement_count(&x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx))), nil
+	return int(C.velr_go_explain_trace_statement_count(x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx))), nil
 }
 
 // StatementMeta returns metadata for one explain statement.
@@ -4376,11 +4640,12 @@ func (x *ExplainTrace) StatementMeta(planIdx, stepIdx, stmtIdx int) (ExplainStat
 	if err != nil {
 		return ExplainStatementMeta{}, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 || stepIdx < 0 || stmtIdx < 0 {
-		return ExplainStatementMeta{}, fmt.Errorf("explain indices cannot be negative")
+		return ExplainStatementMeta{}, argumentErrorf("explain indices cannot be negative")
 	}
 	var raw C.velr_explain_stmt_meta
-	rc := C.velr_go_explain_trace_statement_meta(&x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx), &raw)
+	rc := C.velr_go_explain_trace_statement_meta(x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx), &raw)
 	if int(rc) != int(C.VELR_GO_OK) {
 		return ExplainStatementMeta{}, newError(int(rc), "failed to fetch explain statement metadata")
 	}
@@ -4419,10 +4684,11 @@ func (x *ExplainTrace) SQLitePlanCount(planIdx, stepIdx, stmtIdx int) (int, erro
 	if err != nil {
 		return 0, err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 || stepIdx < 0 || stmtIdx < 0 {
-		return 0, fmt.Errorf("explain indices cannot be negative")
+		return 0, argumentErrorf("explain indices cannot be negative")
 	}
-	return int(C.velr_go_explain_trace_sqlite_plan_count(&x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx))), nil
+	return int(C.velr_go_explain_trace_sqlite_plan_count(x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx))), nil
 }
 
 // SQLitePlanDetail returns one SQLite plan detail string.
@@ -4431,11 +4697,12 @@ func (x *ExplainTrace) SQLitePlanDetail(planIdx, stepIdx, stmtIdx, detailIdx int
 	if err != nil {
 		return "", err
 	}
+	defer x.h.unlock(x)
 	if planIdx < 0 || stepIdx < 0 || stmtIdx < 0 || detailIdx < 0 {
-		return "", fmt.Errorf("explain indices cannot be negative")
+		return "", argumentErrorf("explain indices cannot be negative")
 	}
 	var raw C.velr_strview
-	rc := C.velr_go_explain_trace_sqlite_plan_detail(&x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx), C.size_t(detailIdx), &raw)
+	rc := C.velr_go_explain_trace_sqlite_plan_detail(x.rt.api, ptr, C.size_t(planIdx), C.size_t(stepIdx), C.size_t(stmtIdx), C.size_t(detailIdx), &raw)
 	if int(rc) != int(C.VELR_GO_OK) {
 		return "", newError(int(rc), "failed to fetch SQLite plan detail")
 	}
@@ -4518,9 +4785,10 @@ func (x *ExplainTrace) CompactLen() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer x.h.unlock(x)
 	var length C.size_t
 	var errPtr *C.char
-	if err := x.rt.rcToErr(C.velr_go_explain_trace_compact_len(&x.rt.api, ptr, &length, &errPtr), errPtr); err != nil {
+	if err := x.rt.rcToErr(C.velr_go_explain_trace_compact_len(x.rt.api, ptr, &length, &errPtr), errPtr); err != nil {
 		return 0, err
 	}
 	if length > C.size_t(^uint(0)>>1) {
@@ -4544,17 +4812,23 @@ func (x *ExplainTrace) CompactBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	length, err := x.CompactLen()
-	if err != nil {
+	defer x.h.unlock(x)
+	var rawLength C.size_t
+	var sizeErr *C.char
+	if err := x.rt.rcToErr(C.velr_go_explain_trace_compact_len(x.rt.api, ptr, &rawLength, &sizeErr), sizeErr); err != nil {
 		return nil, err
 	}
+	if rawLength > C.size_t(^uint(0)>>1) {
+		return nil, fmt.Errorf("explain compact rendering is too large")
+	}
+	length := int(rawLength)
 	if length == 0 {
 		return nil, nil
 	}
 	out := make([]byte, length)
 	var written C.size_t
 	var errPtr *C.char
-	if err := x.rt.rcToErr(C.velr_go_explain_trace_compact_write(&x.rt.api, ptr, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &written, &errPtr), errPtr); err != nil {
+	if err := x.rt.rcToErr(C.velr_go_explain_trace_compact_write(x.rt.api, ptr, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &written, &errPtr), errPtr); err != nil {
 		return nil, err
 	}
 	if written > C.size_t(len(out)) {
@@ -4566,7 +4840,7 @@ func (x *ExplainTrace) CompactBytes() ([]byte, error) {
 // WriteCompact writes the compact text rendering to w.
 func (x *ExplainTrace) WriteCompact(w io.Writer) (int64, error) {
 	if w == nil {
-		return 0, fmt.Errorf("nil compact trace writer")
+		return 0, argumentErrorf("nil compact trace writer")
 	}
 	bytes, err := x.CompactBytes()
 	if err != nil {

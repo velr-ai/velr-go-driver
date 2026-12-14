@@ -6,3 +6,6 @@ import _ "embed"
 
 //go:embed runtime/darwin-x64/prebuilt/libvelrc.dylib.gz
 var embeddedRuntime []byte
+
+//go:embed runtime/darwin-x64/prebuilt/libvelrc.dylib.sha256
+var embeddedRuntimeSHA256 string
