@@ -1168,7 +1168,7 @@ func optStrviewToString(v C.velr_strview, what string) (string, bool, error) {
 // Params is a map of named Cypher parameters.
 //
 // Query text references parameters as $name; map keys omit the leading $.
-// Values accept nil, bool, integers fitting int64, finite floats, strings,
+// Values accept nil, bool, integers fitting int64, finite floats, NaN, strings,
 // json.RawMessage, nested lists/arrays, and maps with string keys. Structs must
 // be converted to maps or json.RawMessage. Invalid values return an error.
 type Params map[string]any
@@ -1334,13 +1334,13 @@ func (rt *nativeRuntime) setParam(params *C.velr_query_params, name string, valu
 		return rt.rcToErr(C.velr_go_query_params_set_i64(rt.api, params, nameView, C.int64_t(v), &errPtr), errPtr)
 	case float32:
 		f := float64(v)
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return fmt.Errorf("query parameter %q must be a finite float", name)
+		if math.IsInf(f, 0) {
+			return fmt.Errorf("query parameter %q cannot be infinite", name)
 		}
 		return rt.rcToErr(C.velr_go_query_params_set_f64(rt.api, params, nameView, C.double(f), &errPtr), errPtr)
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("query parameter %q must be a finite float", name)
+		if math.IsInf(v, 0) {
+			return fmt.Errorf("query parameter %q cannot be infinite", name)
 		}
 		return rt.rcToErr(C.velr_go_query_params_set_f64(rt.api, params, nameView, C.double(v), &errPtr), errPtr)
 	case string:
@@ -1701,7 +1701,7 @@ func writePackedQueryParamCell(
 	case json.RawMessage:
 		return appendPackedQueryParamBytes(C.uint8_t(C.VELR_GO_JSON), []byte(v), cellIndex, cellTypes, byteOffsets, byteLens, bytes)
 	case []any, map[string]any:
-		data, err := json.Marshal(v)
+		data, err := marshalQueryParamJSON(v)
 		if err != nil {
 			return fmt.Errorf("query parameter %s cannot be encoded as JSON: %w", path, err)
 		}
@@ -1800,7 +1800,48 @@ func queryParamJSON(value any, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(normalized)
+	return marshalQueryParamJSON(normalized)
+}
+
+func marshalQueryParamJSON(value any) ([]byte, error) {
+	encoded, err := json.Marshal(value)
+	if err == nil {
+		return encoded, nil
+	}
+	var unsupported *json.UnsupportedValueError
+	if !errors.As(err, &unsupported) || unsupported.Value.Kind() != reflect.Float64 ||
+		!math.IsNaN(unsupported.Value.Float()) {
+		return nil, err
+	}
+
+	// Only the NaN path needs the extended format. Normalization already
+	// copied lists and maps, so placeholders never change caller-owned values.
+	var nonfinite [][2]any
+	value = recordQueryParamNaN(value, nil, &nonfinite)
+	payload, err := json.Marshal([2]any{value, nonfinite})
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("\x00velr-param-v1\n"), payload...), nil
+}
+
+func recordQueryParamNaN(value any, path []any, nonfinite *[][2]any) any {
+	switch v := value.(type) {
+	case float64:
+		if math.IsNaN(v) {
+			*nonfinite = append(*nonfinite, [2]any{append([]any{}, path...), "NaN"})
+			return nil
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = recordQueryParamNaN(item, append(path, i), nonfinite)
+		}
+	case map[string]any:
+		for _, key := range sortedRowKeys(v) {
+			v[key] = recordQueryParamNaN(v[key], append(path, key), nonfinite)
+		}
+	}
+	return value
 }
 
 func normalizeQueryParam(value any, path string) (any, error) {
@@ -1835,13 +1876,13 @@ func normalizeQueryParam(value any, path string) (any, error) {
 		return int64(v), nil
 	case float32:
 		f := float64(v)
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil, fmt.Errorf("query parameter %s must be a finite float", path)
+		if math.IsInf(f, 0) {
+			return nil, fmt.Errorf("query parameter %s cannot be infinite", path)
 		}
 		return f, nil
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, fmt.Errorf("query parameter %s must be a finite float", path)
+		if math.IsInf(v, 0) {
+			return nil, fmt.Errorf("query parameter %s cannot be infinite", path)
 		}
 		return v, nil
 	case json.RawMessage:
@@ -3277,8 +3318,8 @@ func (db *DB) ExplainWithParams(cypher string, params Params) (*ExplainTrace, er
 	return newExplainTrace(db.rt, out), nil
 }
 
-// ExplainAnalyze executes the query while tracing its plan, then rolls back
-// changes made during tracing. The trace contains plan information without
+// ExplainAnalyze returns plan diagnostics. Planning may evaluate intermediate
+// steps in a rollback scope. Graph changes do not persist. The trace has no
 // actual execution timings or row counts. Close the returned trace when done.
 func (db *DB) ExplainAnalyze(cypher string) (*ExplainTrace, error) {
 	ptr, err := db.dbPtr()
@@ -3997,8 +4038,8 @@ func (tx *Tx) Explain(cypher string) (*ExplainTrace, error) {
 	return tx.explain(ptr, cypher, false)
 }
 
-// ExplainAnalyze traces execution inside the transaction, then rolls back
-// changes made during tracing. The trace contains plan information without
+// ExplainAnalyze returns plan diagnostics inside the transaction. Graph
+// changes do not persist, even if the transaction commits. The trace has no
 // actual execution timings or row counts. Close the returned trace when done.
 func (tx *Tx) ExplainAnalyze(cypher string) (*ExplainTrace, error) {
 	ptr, err := tx.txPtr()

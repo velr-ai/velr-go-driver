@@ -34,7 +34,7 @@ rows, err := db.Query(
 ```
 
 Supported parameter values are `nil`, `bool`, signed and unsigned integers that
-fit `int64`, finite floats, `string`, `json.RawMessage`, lists, arrays, and maps
+fit `int64`, finite floats, NaN, `string`, `json.RawMessage`, lists, arrays, and maps
 with string keys. Convert structs to maps or explicit `json.RawMessage` before
 binding them.
 
@@ -640,8 +640,10 @@ Velr does not migrate supported older databases automatically on open. Use the
 driver migration API, or run `MIGRATE DATABASE`, from maintenance code when you
 intend to update the on-disk schema. New databases use schema version 12.
 Versions 3 through 9 and version 11 require migration on a writable connection
-before graph queries or transactions can run. Reopen read-only connections after
-migration. Databases created before Velr 0.2.14 require reimporting source data.
+before graph queries or transactions can run. Schema migration is one-way.
+Keep a database backup if you need to reopen it in an older runtime. Reopen
+read-only connections after migration. Databases created before Velr 0.2.14
+require reimporting source data.
 
 ```go
 db, err := velr.Open("mygraph.db")

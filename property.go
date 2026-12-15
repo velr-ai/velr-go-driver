@@ -109,7 +109,7 @@ type Node struct {
 	Identity int64
 
 	// ElementID is the text form of Identity included in decoded node results.
-	// Query the numeric identifier with id(node); elementId() is unsupported.
+	// The Cypher function elementId(node) returns an opaque identifier.
 	ElementID string
 
 	// Labels contains the node labels in database order.
@@ -125,7 +125,7 @@ type Relationship struct {
 	Identity int64
 
 	// ElementID is the text form of Identity included in decoded relationship results.
-	// Query the numeric identifier with id(relationship); elementId() is unsupported.
+	// The Cypher function elementId(relationship) returns an opaque identifier.
 	ElementID string
 
 	// Type is the relationship type.

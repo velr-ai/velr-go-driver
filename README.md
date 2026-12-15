@@ -147,7 +147,7 @@ Connections and transactions expose the same query choices:
 | `Exec` | Scripts that may produce multiple tables | Close the stream and each table |
 
 Bind `$name` through `Params` keys without `$`. Values accept `nil`, booleans,
-integers fitting `int64`, finite floats, strings, `json.RawMessage`, nested
+integers fitting `int64`, finite floats, NaN, strings, `json.RawMessage`, nested
 lists/arrays, and maps with string keys. Convert structs to maps or
 `json.RawMessage`. This example creates nodes from records and collects a filtered result:
 
@@ -632,11 +632,12 @@ relationship types, and property names.
 
 ## Compatibility and maintenance
 
-Opening never migrates a database automatically. New databases use schema
-version 11. Databases at schema versions 3 through 9 require explicit migration
-on a writable connection before graph queries or transactions can run. After
-migration, reopen any read-only connections. Databases created before Velr
-0.2.14 must be recreated by importing the source data.
+New databases use schema version 12. Databases at schema versions 3 through 9
+and version 11 require explicit migration on a writable connection before graph
+queries or transactions can run. Schema migration is one-way. Back up the
+database before running `Migrate()` or `MIGRATE DATABASE`, then reopen any
+read-only connections. Databases created before Velr 0.2.14 require reimporting
+the source data.
 
 ```go
 needsMigration, err := db.NeedsMigration()

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,54 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/memory/mallocator"
 )
+
+func TestNaNQueryParameters(t *testing.T) {
+	db := openSmokeDB(t)
+	defer db.Close()
+
+	assertNaN := func(table *Table) {
+		t.Helper()
+		defer table.Close()
+		cells := collectOneRow(t, table)
+		var scalar, nested float64
+		var label string
+		if err := Scan(cells, &scalar, &nested, &label); err != nil {
+			t.Fatal(err)
+		}
+		if !math.IsNaN(scalar) || !math.IsNaN(nested) || label != "NaN" {
+			t.Fatalf("bound values returned %v, %v, %q", scalar, nested, label)
+		}
+	}
+
+	payload := map[string]any{"values": []float64{1.25, math.NaN()}, "label": "NaN"}
+	mustRun(t, db.RunWithParams(
+		"CREATE (:NaNBinding {scalar: $scalar, values: $payload.values, label: $payload.label})",
+		Params{"scalar": float32(math.NaN()), "payload": payload},
+	))
+	assertNaN(mustExecOne(t, db,
+		"MATCH (n:NaNBinding) RETURN n.scalar, n.values[1], n.label",
+	))
+	if !math.IsNaN(payload["values"].([]float64)[1]) {
+		t.Fatal("binding NaN changed the caller's payload")
+	}
+
+	tx, err := db.BeginTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	table, err := tx.ExecOneWithParams(
+		"UNWIND $rows AS row RETURN row.value, row.parts[0], row.parts[1]",
+		Params{"rows": []map[string]any{{"value": math.NaN(), "parts": []any{math.NaN(), "NaN"}}}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNaN(table)
+	mustRun(t, tx.RunWithParams("MATCH (n:NaNBinding) SET n.scalar = $value", Params{"value": math.NaN()}))
+	mustRun(t, tx.Commit())
+	assertNaN(mustExecOne(t, db, "MATCH (n:NaNBinding) RETURN n.scalar, n.values[1], n.label"))
+}
 
 func TestSmokeFullAPI(t *testing.T) {
 	clearRuntimeOverrides(t)
